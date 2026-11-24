@@ -561,10 +561,7 @@ class SimulatorUpdater:
             for item in data
             if isinstance(item, dict)
             and item.get("prerelease") is True
-            and any(
-                isinstance(asset, dict) and asset.get("name") == asset_name
-                for asset in item.get("assets") or []
-            )
+            and any(isinstance(asset, dict) and asset.get("name") == asset_name for asset in item.get("assets") or [])
         ]
         # Pick by highest semantic tag, not by list order: the API sorts by
         # created_at, and a release published from a long-standing draft keeps
