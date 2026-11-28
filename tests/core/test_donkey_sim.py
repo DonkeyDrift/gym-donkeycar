@@ -380,3 +380,36 @@ def test_wait_until_loaded_default_timeout_keeps_legacy_fallback():
         controller.wait_until_loaded()
 
     assert stopped == []
+
+
+def test_process_lidar_packet_clamps_out_of_range_angles():
+    """Regression: angles hugging 360° or beyond the sweep count must not
+    IndexError the socket reader thread.
+
+    With deg_per_sweep_inc=2 one sweep has 180 slots; rx=359.9 rounds to
+    x_index=180, one past the end. The reader thread treats any handler
+    exception as a dead connection, so a single boundary lidar point killed
+    the whole environment. Edge points are clamped to the boundary index.
+    """
+    handler = _handler_with_mock_client()
+    handler.send_lidar_config(deg_per_sweep_inc=2.0, deg_ang_delta=-1.0, num_sweeps_levels=1)
+    points = handler.process_lidar_packet(
+        [
+            {"rx": 359.9, "ry": 0.0, "d": 1.5},
+            {"rx": 0.0, "ry": 0.9, "d": 2.5},
+        ]
+    )
+    assert points.shape == (180,)
+    assert points[179] == 1.5  # 359.9° clamps to the last slot of the sweep
+    assert points[0] == 2.5  # ry=0.9 rounds to sweep 1, clamped back to sweep 0
+
+
+def test_process_lidar_packet_survives_degenerate_lidar_config():
+    """A degenerate lidar config (zero increment / zero delta / zero sweeps)
+    must degrade to a sane array instead of ZeroDivisionError-ing the reader
+    thread on the first packet."""
+    handler = _handler_with_mock_client()
+    handler.send_lidar_config(deg_per_sweep_inc=0.0, deg_ang_delta=0.0, num_sweeps_levels=0)
+    points = handler.process_lidar_packet([{"rx": 359.9, "ry": 3.0, "d": 0.7}])
+    assert points.size >= 1
+    assert 0.7 in points

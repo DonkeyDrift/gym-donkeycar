@@ -1107,8 +1107,11 @@ class DonkeyUnitySimHandler(IMesgHandler):
         self.lidar_deg_ang_delta = float(deg_ang_delta)
 
     def process_lidar_packet(self, lidar_info: List[Dict[str, float]]) -> np.ndarray:
-        point_per_sweep = int(360 / self.lidar_deg_per_sweep_inc)
-        points_num = round(abs(self.lidar_num_sweep_levels * point_per_sweep))
+        # 退化配置兜底:增量 <=0 时按 1°/采样(360 点)处理,层数/每层点数至少为 1,
+        # 否则首个 lidar 包就在接收线程里 ZeroDivisionError/IndexError。
+        point_per_sweep = max(int(360 / self.lidar_deg_per_sweep_inc), 1) if self.lidar_deg_per_sweep_inc > 0 else 360
+        num_sweeps = max(int(self.lidar_num_sweep_levels), 1)
+        points_num = round(abs(num_sweeps * point_per_sweep))
         reconstructed_lidar_info = [-1 for _ in range(points_num)]  # we chose -1 to be the "None" value
 
         if lidar_info is not None:
@@ -1117,8 +1120,14 @@ class DonkeyUnitySimHandler(IMesgHandler):
                 ry = point["ry"]
                 d = point["d"]
 
-                x_index = round(abs(rx / self.lidar_deg_per_sweep_inc))
-                y_index = round(abs(ry / self.lidar_deg_ang_delta))
+                x_index = round(abs(rx / self.lidar_deg_per_sweep_inc)) if self.lidar_deg_per_sweep_inc > 0 else 0
+                y_index = round(abs(ry / self.lidar_deg_ang_delta)) if self.lidar_deg_ang_delta else 0
+
+                # 角度贴边(rx→360°)或超出层数时,四舍五入会把索引推到 size 之外,
+                # IndexError 会炸掉接收线程并被当成连接断开。lidar 角度按定义环绕,
+                # 贴边点 clamp 到边界索引。
+                x_index = min(max(x_index, 0), point_per_sweep - 1)
+                y_index = min(max(y_index, 0), num_sweeps - 1)
 
                 reconstructed_lidar_info[point_per_sweep * y_index + x_index] = d
 
