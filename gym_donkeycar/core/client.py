@@ -66,8 +66,7 @@ class SDClient:
         except ConnectionRefusedError as err:
             self.s.close()
             raise Exception(
-                "Could not connect to server. Is it running? "
-                "If you specified 'remote', then you must start it manually."
+                "Could not connect to server. Is it running? " "If you specified 'remote', then you must start it manually."
             ) from err
         except OSError:
             self.s.close()
