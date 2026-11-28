@@ -61,7 +61,7 @@ def supply_defaults(conf: Dict[str, Any]) -> None:
         conf["host"] = os.environ.get("DONKEY_SIM_HOST", "localhost")
 
     if "port" not in conf:
-        conf["port"] = int(os.environ.get("DONKEY_SIM_PORT", 9091))
+        conf["port"] = int(os.environ.get("DONKEY_SIM_PORT", "9091"))
 
     if "headless" not in conf:
         conf["headless"] = os.environ.get("DONKEY_SIM_HEADLESS", "0") == "1"
@@ -325,57 +325,77 @@ class DonkeyEnv(gym.Env):
 
 # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~ #
 
+# 场景子类统一写法:显式收 conf/render_mode,关卡名覆写进 kwargs 再前传。
+# 两个坑都别踩——
+# 1) super().__init__(level="...", *args, **kwargs):DonkeyEnv 的第一个形参
+#    就是 level,任何位置实参都先绑到它,再与关键字 level 冲突(位置传 conf
+#    即 TypeError);
+# 2) super().__init__(level="...", **kwargs):调用方显式传 level 时与关键字
+#    硬编码撞车(重复关键字)。
+# 先 kwargs["level"]=... 覆写(子类语义=关卡固定),再只传 conf/render_mode。
+
 
 class GeneratedRoadsEnv(DonkeyEnv):
-    def __init__(self, *args, **kwargs):
-        super().__init__(level="generated_road", *args, **kwargs)
+    def __init__(self, conf=None, render_mode=None, **kwargs):
+        kwargs["level"] = "generated_road"
+        super().__init__(conf=conf, render_mode=render_mode, **kwargs)
 
 
 class WarehouseEnv(DonkeyEnv):
-    def __init__(self, *args, **kwargs):
-        super().__init__(level="warehouse", *args, **kwargs)
+    def __init__(self, conf=None, render_mode=None, **kwargs):
+        kwargs["level"] = "warehouse"
+        super().__init__(conf=conf, render_mode=render_mode, **kwargs)
 
 
 class AvcSparkfunEnv(DonkeyEnv):
-    def __init__(self, *args, **kwargs):
-        super().__init__(level="sparkfun_avc", *args, **kwargs)
+    def __init__(self, conf=None, render_mode=None, **kwargs):
+        kwargs["level"] = "sparkfun_avc"
+        super().__init__(conf=conf, render_mode=render_mode, **kwargs)
 
 
 class GeneratedTrackEnv(DonkeyEnv):
-    def __init__(self, *args, **kwargs):
-        super().__init__(level="generated_track", *args, **kwargs)
+    def __init__(self, conf=None, render_mode=None, **kwargs):
+        kwargs["level"] = "generated_track"
+        super().__init__(conf=conf, render_mode=render_mode, **kwargs)
 
 
 class MountainTrackEnv(DonkeyEnv):
-    def __init__(self, *args, **kwargs):
-        super().__init__(level="mountain_track", *args, **kwargs)
+    def __init__(self, conf=None, render_mode=None, **kwargs):
+        kwargs["level"] = "mountain_track"
+        super().__init__(conf=conf, render_mode=render_mode, **kwargs)
 
 
 class RoboRacingLeagueTrackEnv(DonkeyEnv):
-    def __init__(self, *args, **kwargs):
-        super().__init__(level="roboracingleague_1", *args, **kwargs)
+    def __init__(self, conf=None, render_mode=None, **kwargs):
+        kwargs["level"] = "roboracingleague_1"
+        super().__init__(conf=conf, render_mode=render_mode, **kwargs)
 
 
 class WaveshareEnv(DonkeyEnv):
-    def __init__(self, *args, **kwargs):
-        super().__init__(level="waveshare", *args, **kwargs)
+    def __init__(self, conf=None, render_mode=None, **kwargs):
+        kwargs["level"] = "waveshare"
+        super().__init__(conf=conf, render_mode=render_mode, **kwargs)
 
 
 class MiniMonacoEnv(DonkeyEnv):
-    def __init__(self, *args, **kwargs):
-        super().__init__(level="mini_monaco", *args, **kwargs)
+    def __init__(self, conf=None, render_mode=None, **kwargs):
+        kwargs["level"] = "mini_monaco"
+        super().__init__(conf=conf, render_mode=render_mode, **kwargs)
 
 
 class WarrenTrackEnv(DonkeyEnv):
-    def __init__(self, *args, **kwargs):
-        super().__init__(level="warren", *args, **kwargs)
+    def __init__(self, conf=None, render_mode=None, **kwargs):
+        kwargs["level"] = "warren"
+        super().__init__(conf=conf, render_mode=render_mode, **kwargs)
 
 
 class ThunderhillTrackEnv(DonkeyEnv):
-    def __init__(self, *args, **kwargs):
-        super().__init__(level="thunderhill", *args, **kwargs)
+    def __init__(self, conf=None, render_mode=None, **kwargs):
+        kwargs["level"] = "thunderhill"
+        super().__init__(conf=conf, render_mode=render_mode, **kwargs)
 
 
 class CircuitLaunchEnv(DonkeyEnv):
-    def __init__(self, *args, **kwargs):
-        super().__init__(level="circuit_launch", *args, **kwargs)
+    def __init__(self, conf=None, render_mode=None, **kwargs):
+        kwargs["level"] = "circuit_launch"
+        super().__init__(conf=conf, render_mode=render_mode, **kwargs)
