@@ -176,7 +176,7 @@ def _atomic_write_json(path: Path, data: Dict[str, Any]) -> None:
         os.replace(str(tmp_path), str(path))
     except OSError as exc:
         _silent_unlink(tmp_path)
-        raise SimulatorUpdateError("cannot write %s: %s" % (path, exc))
+        raise SimulatorUpdateError("cannot write %s: %s" % (path, exc)) from exc
 
 
 def _load_json_file(path: Path) -> Dict[str, Any]:
@@ -185,7 +185,7 @@ def _load_json_file(path: Path) -> Dict[str, Any]:
         with open(str(path), "r", encoding="utf-8") as fh:
             data = json.load(fh)
     except (OSError, ValueError) as exc:
-        raise SimulatorUpdateError("cannot read %s: %s" % (path, exc))
+        raise SimulatorUpdateError("cannot read %s: %s" % (path, exc)) from exc
     if not isinstance(data, dict):
         raise SimulatorUpdateError("invalid format in %s: expected a JSON object" % path)
     return data
@@ -423,10 +423,10 @@ class SimulatorUpdater:
     def _asset_name(self) -> str:
         try:
             return _PLATFORM_ASSET_NAMES[self.platform]
-        except KeyError:
+        except KeyError as exc:
             raise SimulatorUpdateError(
                 "unsupported platform %r for simulator updates (expected darwin, win32 or linux)" % self.platform
-            )
+            ) from exc
 
     def _read_cached_release(self) -> Optional[SimulatorRelease]:
         if self.cache_seconds <= 0:
@@ -744,7 +744,7 @@ class SimulatorUpdater:
         try:
             archive = zipfile.ZipFile(str(zip_path))
         except (zipfile.BadZipFile, OSError) as exc:
-            raise SimulatorUpdateError("downloaded archive is not a valid zip file: %s" % exc)
+            raise SimulatorUpdateError("downloaded archive is not a valid zip file: %s" % exc) from exc
         with archive:
             for info in archive.infolist():
                 self._check_zip_entry(info)
@@ -757,7 +757,7 @@ class SimulatorUpdater:
                     with archive.open(info) as src, open(str(target), "wb") as dst:
                         shutil.copyfileobj(src, dst)
                 except (RuntimeError, OSError, zipfile.BadZipFile) as exc:
-                    raise SimulatorUpdateError("failed to extract %r: %s" % (info.filename, exc))
+                    raise SimulatorUpdateError("failed to extract %r: %s" % (info.filename, exc)) from exc
 
     def _find_executable(self, directory: Path) -> Path:
         """Locate the simulator executable inside an extracted archive or version dir.
@@ -848,7 +848,7 @@ class SimulatorUpdater:
             raise
         except OSError as exc:
             shutil.rmtree(str(staging_dir), ignore_errors=True)
-            raise SimulatorUpdateError("failed to stage release %r: %s" % (release.tag, exc))
+            raise SimulatorUpdateError("failed to stage release %r: %s" % (release.tag, exc)) from exc
 
     def _load_staged(self) -> Dict[str, Any]:
         if not self.staged_path.exists():
@@ -899,8 +899,8 @@ class SimulatorUpdater:
                 raise SimulatorUpdateError("staging directory is missing: %s" % staging_dir)
             try:
                 executable.relative_to(staging_dir)
-            except ValueError:
-                raise SimulatorUpdateError("staged executable escapes the staging directory: %s" % executable)
+            except ValueError as exc:
+                raise SimulatorUpdateError("staged executable escapes the staging directory: %s" % executable) from exc
             if pid is not None and not wait_for_pid(pid, timeout=timeout):
                 raise SimulatorUpdateError("simulator process %s is still running; cannot apply the update" % pid)
             target = self.versions_dir / safe_tag
@@ -915,7 +915,7 @@ class SimulatorUpdater:
                 try:
                     os.replace(str(staging_dir), str(target))
                 except OSError as exc:
-                    raise SimulatorUpdateError("cannot move staged update into place: %s" % exc)
+                    raise SimulatorUpdateError("cannot move staged update into place: %s" % exc) from exc
                 executable = target / executable.relative_to(staging_dir)
                 if not executable.is_file():
                     raise SimulatorUpdateError("staged executable is missing after install: %s" % executable)
