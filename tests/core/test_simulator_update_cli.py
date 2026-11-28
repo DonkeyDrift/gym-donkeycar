@@ -20,9 +20,21 @@ _core_updater_stub.DEFAULT_SIMULATOR_UPDATE_REPO = "DonkeyDrift/gym-donkeycar"
 _core_updater_stub.SimulatorUpdater = object
 _core_updater_stub.resolve_managed_executable = None
 _core_updater_stub.wait_for_pid = None
+
+# Remember whether the real updater module was already imported, swap the stub
+# in only for the import below, then put the original state back. Leaving the
+# stub in sys.modules pollutes every test module collected after this file,
+# because the stub carries no real updater logic.
+_real_core_updater = sys.modules.pop("gym_donkeycar.core.simulator_updater", None)
 sys.modules["gym_donkeycar.core.simulator_updater"] = _core_updater_stub
 
-import gym_donkeycar.simulator_update as simulator_update
+try:
+    import gym_donkeycar.simulator_update as simulator_update
+finally:
+    if _real_core_updater is not None:
+        sys.modules["gym_donkeycar.core.simulator_updater"] = _real_core_updater
+    else:
+        sys.modules.pop("gym_donkeycar.core.simulator_updater", None)
 
 
 class FakeUpdater:
