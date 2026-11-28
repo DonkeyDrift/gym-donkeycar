@@ -431,3 +431,26 @@ def test_process_lidar_packet_survives_degenerate_lidar_config():
     points = handler.process_lidar_packet([{"rx": 359.9, "ry": 3.0, "d": 0.7}])
     assert points.size >= 1
     assert 0.7 in points
+
+
+def test_render_rgb_array_returns_camera_frame():
+    """render() was a no-op stub, so the declared rgb_array mode returned None
+    and gymnasium's env checker failed. It must return the latest camera
+    frame, None for human mode, and None in state_obs mode (no camera
+    stream)."""
+    handler = _handler_with_mock_client()
+    assert handler.render("rgb_array") is handler.image_array
+    assert handler.render("human") is None
+    handler.state_obs = True
+    assert handler.render("rgb_array") is None
+
+
+def test_image_buffers_match_the_declared_uint8_observation_space():
+    """The observation space declares uint8 but the pre-telemetry buffers were
+    float64 zeros, so the first observation dtype mismatched its space."""
+    handler = _handler_with_mock_client()
+    assert handler.image_array.dtype == np.uint8
+    with patch("gym_donkeycar.envs.donkey_sim.time.sleep"):
+        handler.reset()
+    assert handler.image_array.dtype == np.uint8
+    assert handler.image_array.shape == (24, 32, 3)

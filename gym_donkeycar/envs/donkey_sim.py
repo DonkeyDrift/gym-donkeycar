@@ -167,8 +167,8 @@ class DonkeyUnitySimContoller:
     def exit_scene(self) -> None:
         self.handler.send_exit_scene()
 
-    def render(self, mode: str) -> None:
-        pass
+    def render(self, mode: str):
+        return self.handler.render(mode)
 
     def is_game_over(self) -> bool:
         return self.handler.is_game_over()
@@ -216,7 +216,7 @@ class DonkeyUnitySimHandler(IMesgHandler):
 
         # sensor size - height, width, depth
         self.camera_img_size = conf["cam_resolution"]
-        self.image_array = np.zeros(self.camera_img_size)
+        self.image_array = np.zeros(self.camera_img_size, dtype=np.uint8)
         self.image_array_b = None
         self.last_obs = self.image_array
         self.time_received = time.time()
@@ -395,7 +395,7 @@ class DonkeyUnitySimHandler(IMesgHandler):
             )
             self.send_cam_config(**cam_config_b, msg_type="cam_config_b")
             logger.info(f"done sending cam config B. {cam_config_b}")
-            self.image_array_b = np.zeros(self.camera_img_size)
+            self.image_array_b = np.zeros(self.camera_img_size, dtype=np.uint8)
 
         if "lidar_config" in conf.keys():
             if "degPerSweepInc" in conf:
@@ -534,7 +534,7 @@ class DonkeyUnitySimHandler(IMesgHandler):
 
     def _clear_episode_state(self) -> None:
         self.steps_since_reset = 0
-        self.image_array = np.zeros(self.camera_img_size)
+        self.image_array = np.zeros(self.camera_img_size, dtype=np.uint8)
         self.image_array_b = None
         self.last_obs = self.image_array
         self.time_received = time.time()
@@ -673,6 +673,14 @@ class DonkeyUnitySimHandler(IMesgHandler):
         # self.timer.on_frame()
 
         return observation, reward, done, info
+
+    def render(self, mode: str):
+        """Gymnasium 渲染钩子:`rgb_array` 返回最近一帧相机图像(首帧遥测前是
+        全零缓冲);`human` 模式由模拟器自己的窗口呈现,返回 None。state_obs
+        模式没有相机流,rgb_array 无有效帧,同样返回 None。"""
+        if mode == "rgb_array" and not self.state_obs:
+            return self.image_array
+        return None
 
     def _check_no_progress(self) -> bool:
         """奖励 v2:滑动窗(默认 10s)内遥测 pos 累计位移 < no_progress_dist(默认 1m)

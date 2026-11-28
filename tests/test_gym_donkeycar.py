@@ -107,3 +107,13 @@ def test_supply_defaults_port_env_var(monkeypatch):
     supply_defaults(conf)
     assert conf["port"] == 9091
     assert isinstance(conf["port"], int)
+
+
+def test_env_render_delegates_to_viewer_with_render_mode(mocker):
+    """render() must reach the sim controller with the configured mode
+    instead of returning None unconditionally (the old stub broke the
+    declared rgb_array mode)."""
+    sim_ctl = _mock_sim_classes(mocker)
+    env = GeneratedRoadsEnv({"exe_path": "remote", "start_delay": 0.0}, render_mode="rgb_array")
+    assert env.render() == sim_ctl.return_value.render.return_value
+    sim_ctl.return_value.render.assert_called_once_with("rgb_array")
