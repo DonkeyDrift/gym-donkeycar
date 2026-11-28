@@ -15,7 +15,7 @@ import logging
 import select
 import socket
 import time
-from threading import Thread, current_thread
+from threading import Lock, Thread, current_thread
 from typing import Any, Dict
 
 from .util import replace_float_notation
@@ -35,6 +35,10 @@ def _t(key, dt):
 class SDClient:
     def __init__(self, host: str, port: int, poll_socket_sleep_time: float = 0.001):
         self.msg = None
+        # 出站单槽是有损队列(只留最后一帧),但读写必须原子:主线程 send() 与
+        # 读线程"检查→sendall→清空"竞争时,恰好在检查后、清空前落下的发送
+        # 会被读线程的置 None 吞掉,丢一条控制指令。
+        self._outgoing_lock = Lock()
         self.host = host
         self.port = port
         self.poll_socket_sleep_sec = poll_socket_sleep_time
@@ -78,7 +82,14 @@ class SDClient:
         self.th.start()
 
     def send(self, m: str) -> None:
-        self.msg = m
+        with self._outgoing_lock:
+            self.msg = m
+
+    def _take_outgoing(self):
+        """Atomically pop the queued outgoing message (or None)."""
+        with self._outgoing_lock:
+            outgoing, self.msg = self.msg, None
+        return outgoing
 
     def send_now(self, msg: str) -> None:
         logger.debug("send_now:" + msg)
@@ -205,10 +216,10 @@ class SDClient:
                         _t("parse", time.perf_counter() - t2)
 
                 for s in writable:
-                    if self.msg is not None:
-                        logger.debug("sending " + self.msg)
-                        s.sendall(self.msg.encode("utf-8"))
-                        self.msg = None
+                    outgoing = self._take_outgoing()
+                    if outgoing is not None:
+                        logger.debug("sending " + outgoing)
+                        s.sendall(outgoing.encode("utf-8"))
 
                 if len(exceptional) > 0:
                     raise ConnectionError("simulator socket exception")
