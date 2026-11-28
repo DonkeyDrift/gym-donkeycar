@@ -382,6 +382,24 @@ def test_wait_until_loaded_default_timeout_keeps_legacy_fallback():
     assert stopped == []
 
 
+def test_sync_reset_wait_uses_monotonic_deadline():
+    """The sync-mode reset wait must time out against a monotonic clock
+    (NTP jumps must not shrink or extend the 10s window) and must return
+    even when no telemetry ever arrives."""
+    handler = _handler_with_mock_client()
+    handler.sync_mode = True
+    handler.client = SimpleNamespace(
+        is_connected=lambda: True,
+        send_now=lambda message: None,
+        queue_message=lambda message: None,
+        do_process_msgs=True,
+    )
+    with patch("gym_donkeycar.envs.donkey_sim.time.monotonic", side_effect=[0.0, 11.0]), patch(
+        "gym_donkeycar.envs.donkey_sim.time.sleep"
+    ):
+        handler.reset(seed=1)  # must return instead of spinning for the real 10s
+
+
 def test_process_lidar_packet_clamps_out_of_range_angles():
     """Regression: angles hugging 360° or beyond the sweep count must not
     IndexError the socket reader thread.

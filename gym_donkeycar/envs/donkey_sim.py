@@ -512,15 +512,17 @@ class DonkeyUnitySimHandler(IMesgHandler):
         if self.sync_mode:
             # 同步模式:先清状态,再发 reset_car,自旋等模拟器的 reset 应答帧
             # (timeScale=0 下没有异步流,必须先等到应答再让上层 observe)
+            # deadline 用单调钟:NTP 跳变不会把 10s 等待变成 0s 或无穷(与
+            # observe() 的超时口径一致)。
             self._clear_episode_state()
             self.send_reset_car(seed=seed)
-            deadline = time.time() + 10.0
+            deadline = time.monotonic() + 10.0
             last = self.time_received
             while self.time_received == last:
                 client = self.client
                 if client is None or not getattr(client, "do_process_msgs", True):
                     break
-                if time.time() > deadline:
+                if time.monotonic() > deadline:
                     logger.warning("reset: timeout waiting for sync reset answer frame")
                     break
                 time.sleep(0.001)
