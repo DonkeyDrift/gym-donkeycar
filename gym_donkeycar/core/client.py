@@ -63,14 +63,12 @@ class SDClient:
         logger.info("connecting to %s:%d " % (self.host, self.port))
         try:
             self.s.connect((self.host, self.port))
-        except ConnectionRefusedError:
+        except ConnectionRefusedError as err:
             self.s.close()
-            raise (
-                Exception(
-                    "Could not connect to server. Is it running? "
-                    "If you specified 'remote', then you must start it manually."
-                )
-            )
+            raise Exception(
+                "Could not connect to server. Is it running? "
+                "If you specified 'remote', then you must start it manually."
+            ) from err
         except OSError:
             self.s.close()
             raise
@@ -218,7 +216,9 @@ class SDClient:
 
             except Exception as e:
                 if self.do_process_msgs:
-                    logger.warning("simulator connection lost: %s", e)
+                    # exc_info 必须保留:handler 自己抛的异常(如场景名不在列表)
+                    # 也从这里出去,没有栈会被误报成纯连接问题,无从排查。
+                    logger.warning("simulator connection lost: %s", e, exc_info=True)
                     self.aborted = True
                     self.do_process_msgs = False
                     try:
