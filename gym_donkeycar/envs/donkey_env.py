@@ -254,14 +254,16 @@ class DonkeyEnv(gym.Env):
 
     def _finish_background_update(self) -> None:
         """Apply a background-staged update if the worker already finished."""
-        thread = self.update_thread
-        if thread is None or self.updater is None:
+        # getattr 兜底:__init__ 半途失败的对象会被 __del__ 走到这,属性可能缺。
+        thread = getattr(self, "update_thread", None)
+        updater = getattr(self, "updater", None)
+        if thread is None or updater is None:
             return
         if thread.is_alive():
             # give a just-finished staging a moment to complete, but never
             # block shutdown on a slow download
             thread.join(timeout=0.5)
-        if not thread.is_alive() and self.update_staged:
+        if not thread.is_alive() and getattr(self, "update_staged", False):
             self._apply_staged_and_clean()
             self.update_staged = False
 
@@ -269,11 +271,25 @@ class DonkeyEnv(gym.Env):
         self.close()
 
     def close(self) -> None:
-        if hasattr(self, "viewer") and self.viewer is not None:
-            self.viewer.quit()
-        if hasattr(self, "proc") and self.proc is not None:
-            self.proc.quit()
-        self._finish_background_update()
+        # 每步清理独立兜底:viewer.quit()(断开 socket)失败绝不能阻断
+        # proc.quit()(杀模拟器进程),否则连接异常时模拟器进程泄漏。
+        # close 必须幂等且对半初始化对象安全——__del__ 会调用它。
+        viewer = getattr(self, "viewer", None)
+        if viewer is not None:
+            try:
+                viewer.quit()
+            except Exception:
+                logger.warning("failed to disconnect the simulator client", exc_info=True)
+        proc = getattr(self, "proc", None)
+        if proc is not None:
+            try:
+                proc.quit()
+            except Exception:
+                logger.warning("failed to quit the simulator process", exc_info=True)
+        try:
+            self._finish_background_update()
+        except Exception:
+            logger.warning("failed to finish background simulator update", exc_info=True)
         self.viewer = None
         self.proc = None
 
