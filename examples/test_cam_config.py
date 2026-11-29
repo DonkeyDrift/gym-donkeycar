@@ -83,7 +83,9 @@ if __name__ == "__main__":
             print("Actual camera size: {}".format(obv.shape))
 
         done = terminated or truncated
-        if done or (info["hit"] is True):
+        # info["hit"] 是字符串:正常为 "none",碰撞时为碰撞对象名;
+        # `is True` 与字符串比较永远为 False,碰撞分支成了死代码。
+        if done or info["hit"] != "none":
             obv, info = env.reset()
             print("Exiting d/h: {}/{}".format(done, info["hit"]))
             break
