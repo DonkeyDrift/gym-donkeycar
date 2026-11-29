@@ -4,10 +4,12 @@
 """Tests for `gym_donkeycar` package."""
 
 import gymnasium as gym
+import pytest
 
 from gym_donkeycar.envs.donkey_env import (
     AvcSparkfunEnv,
     CircuitLaunchEnv,
+    DonkeyEnv,
     GeneratedRoadsEnv,
     GeneratedTrackEnv,
     MiniMonacoEnv,
@@ -117,3 +119,80 @@ def test_env_render_delegates_to_viewer_with_render_mode(mocker):
     env = GeneratedRoadsEnv({"exe_path": "remote", "start_delay": 0.0}, render_mode="rgb_array")
     assert env.render() == sim_ctl.return_value.render.return_value
     sim_ctl.return_value.render.assert_called_once_with("rgb_array")
+
+
+@pytest.mark.parametrize("frame_skip", [0, -1, 1.5, "2", None, True, False])
+def test_frame_skip_rejects_invalid_values_before_starting_simulator(mocker, frame_skip):
+    proc_cls = mocker.patch("gym_donkeycar.envs.donkey_env.DonkeyUnityProcess")
+    sim_ctl = mocker.patch("gym_donkeycar.envs.donkey_env.DonkeyUnitySimContoller")
+    sim_ctl.return_value.get_sensor_size.return_value = (8, 8, 3)
+
+    with pytest.raises(ValueError, match="frame_skip"):
+        DonkeyEnv("generated_track", {"exe_path": "/fake/donkey_sim", "frame_skip": frame_skip})
+
+    proc_cls.assert_not_called()
+    sim_ctl.assert_not_called()
+
+
+def test_constructor_failure_quits_process_while_exception_is_retained(mocker):
+    """Keeping the constructor traceback alive must not defer process cleanup
+    to __del__; the failed environment is still reachable from that traceback."""
+    proc_cls = mocker.patch("gym_donkeycar.envs.donkey_env.DonkeyUnityProcess")
+    sim_ctl = mocker.patch("gym_donkeycar.envs.donkey_env.DonkeyUnitySimContoller")
+    sim_ctl.side_effect = RuntimeError("viewer construction failed")
+
+    with pytest.raises(RuntimeError, match="viewer construction failed") as excinfo:
+        DonkeyEnv("generated_track", {"exe_path": "remote", "start_delay": 0.0})
+
+    assert excinfo.value.__traceback__ is not None
+    proc_cls.return_value.quit.assert_called_once()
+
+
+def test_child_exit_during_startup_fails_before_viewer_connect(mocker):
+    proc_cls = mocker.patch("gym_donkeycar.envs.donkey_env.DonkeyUnityProcess")
+    proc = proc_cls.return_value
+    proc.proc1 = mocker.Mock(returncode=1)
+    proc.is_running = False
+    sim_ctl = mocker.patch("gym_donkeycar.envs.donkey_env.DonkeyUnitySimContoller")
+
+    with pytest.raises(RuntimeError, match="exited during startup"):
+        DonkeyEnv("generated_track", {"exe_path": "/fake/donkey_sim", "start_delay": 0.0})
+
+    sim_ctl.assert_not_called()
+    proc.quit.assert_called_once()
+
+
+def test_observation_space_uses_camera_shape_after_config_is_sent(mocker):
+    """Camera overrides are sent while waiting for the car to load, so the
+    Box must be declared after that handshake rather than from the seed shape."""
+    sim_ctl = _mock_sim_classes(mocker)
+    viewer = sim_ctl.return_value
+    viewer.get_sensor_size.return_value = (4, 4, 3)
+
+    def finish_loading():
+        viewer.get_sensor_size.return_value = (3, 2, 3)
+
+    viewer.wait_until_loaded.side_effect = finish_loading
+    env = DonkeyEnv(
+        "generated_track",
+        {
+            "exe_path": "remote",
+            "start_delay": 0.0,
+            "cam_resolution": (4, 4, 3),
+            "cam_config": {"img_w": 2, "img_h": 3},
+        },
+    )
+
+    assert env.observation_space.shape == (3, 2, 3)
+
+
+def test_reset_propagates_sync_timeout(mocker):
+    sim_ctl = _mock_sim_classes(mocker)
+    sim_ctl.return_value.reset.side_effect = TimeoutError("sync reset timed out")
+    mocker.patch("gym_donkeycar.envs.donkey_env.time.sleep")
+    env = DonkeyEnv("generated_track", {"exe_path": "remote", "start_delay": 0.0, "sync_mode": True})
+
+    with pytest.raises(TimeoutError, match="sync reset"):
+        env.reset()
+
+    env.close()

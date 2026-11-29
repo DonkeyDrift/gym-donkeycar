@@ -369,10 +369,23 @@ class DonkeyUnitySimHandler(IMesgHandler):
             )
             # cam_resolution 原生映射:客户端缓冲尺寸必须同步给 sim 相机,
             # 否则 sim 按默认 120×160 出图、本地按 240×320 解码,空间与实际
-            # 观测错位(2026-10-20 分辨率路线探针实测)。
-            if "img_w" not in cam_config and "img_h" not in cam_config and getattr(self, "camera_img_size", None):
-                cam_config["img_w"] = self.camera_img_size[1]
-                cam_config["img_h"] = self.camera_img_size[0]
+            # 观测错位(2026-10-20 分辨率路线探针实测)。单轴覆盖也要补齐
+            # 另一轴的缺省值,并让本地声明/缓冲与最终发送尺寸一致。
+            if getattr(self, "camera_img_size", None):
+                height, width, depth = self.camera_img_size
+                img_w = cam_config.get("img_w")
+                img_h = cam_config.get("img_h")
+                if isinstance(img_w, (int, np.integer)) and not isinstance(img_w, bool) and img_w > 0:
+                    width = img_w
+                else:
+                    cam_config["img_w"] = width
+                if isinstance(img_h, (int, np.integer)) and not isinstance(img_h, bool) and img_h > 0:
+                    height = img_h
+                else:
+                    cam_config["img_h"] = height
+                self.camera_img_size = (height, width, depth)
+                self.image_array = np.zeros(self.camera_img_size, dtype=np.uint8)
+                self.last_obs = self.image_array
             self.send_cam_config(**cam_config)
             logger.info(f"done sending cam config. {cam_config}")
 
@@ -527,7 +540,7 @@ class DonkeyUnitySimHandler(IMesgHandler):
                     break
                 if time.monotonic() > deadline:
                     logger.warning("reset: timeout waiting for sync reset answer frame")
-                    break
+                    raise TimeoutError("sync reset timed out waiting for an answer frame")
                 time.sleep(0.001)
         else:
             # 异步模式保持原行为:先发复位,睡 1s 让模拟器落地,再清本地状态
@@ -772,14 +785,6 @@ class DonkeyUnitySimHandler(IMesgHandler):
         if "speed" in message:
             self.speed = message["speed"]
 
-        e = [self.pitch * np.pi / 180.0, self.yaw * np.pi / 180.0, self.roll * np.pi / 180.0]
-        q = euler_to_quat(e)
-
-        forward = rotate_vec(q, [0.0, 0.0, 1.0])
-
-        # dot
-        self.forward_vel = forward[0] * self.vel_x + forward[1] * self.vel_y + forward[2] * self.vel_z
-
         for key, attr in (("gyro_x", "gyro_x"), ("gyro_y", "gyro_y"), ("gyro_z", "gyro_z")):
             if key in message:
                 setattr(self, attr, message[key])
@@ -793,6 +798,14 @@ class DonkeyUnitySimHandler(IMesgHandler):
         for key, attr in (("roll", "roll"), ("pitch", "pitch"), ("yaw", "yaw")):
             if key in message:
                 setattr(self, attr, message[key])
+
+        # Derive forward velocity only after this frame's velocity and
+        # orientation have been applied; partial telemetry retains the prior
+        # values for fields omitted from the current message.
+        e = [self.pitch * np.pi / 180.0, self.yaw * np.pi / 180.0, self.roll * np.pi / 180.0]
+        q = euler_to_quat(e)
+        forward = rotate_vec(q, [0.0, 0.0, 1.0])
+        self.forward_vel = forward[0] * self.vel_x + forward[1] * self.vel_y + forward[2] * self.vel_z
 
         # Cross track error not always present.
         # Will be missing if path is not setup in the given scene.

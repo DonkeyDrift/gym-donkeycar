@@ -22,6 +22,7 @@ from unittest.mock import patch
 
 import numpy as np
 import pytest
+from gymnasium import spaces
 from PIL import Image
 
 from gym_donkeycar.core.client import SDClient
@@ -134,6 +135,7 @@ def _handler_with_mock_client(timeout=None):
         "level": "generated_track",
         "max_cte": 8.0,
         "cam_resolution": (24, 32, 3),
+        "log_level": logging.CRITICAL,
     }
     if timeout is not None:
         conf["observe_timeout"] = timeout
@@ -382,10 +384,9 @@ def test_wait_until_loaded_default_timeout_keeps_legacy_fallback():
     assert stopped == []
 
 
-def test_sync_reset_wait_uses_monotonic_deadline():
-    """The sync-mode reset wait must time out against a monotonic clock
-    (NTP jumps must not shrink or extend the 10s window) and must return
-    even when no telemetry ever arrives."""
+def test_sync_reset_timeout_raises_instead_of_returning_stale_observation():
+    """A connected but silent synchronous simulator must fail reset rather
+    than letting observe() fabricate a successful zero-buffer observation."""
     handler = _handler_with_mock_client()
     handler.sync_mode = True
     handler.client = SimpleNamespace(
@@ -397,7 +398,8 @@ def test_sync_reset_wait_uses_monotonic_deadline():
     with patch("gym_donkeycar.envs.donkey_sim.time.monotonic", side_effect=[0.0, 11.0]), patch(
         "gym_donkeycar.envs.donkey_sim.time.sleep"
     ):
-        handler.reset(seed=1)  # must return instead of spinning for the real 10s
+        with pytest.raises(TimeoutError, match="sync reset"):
+            handler.reset(seed=1)
 
 
 def test_process_lidar_packet_clamps_out_of_range_angles():
@@ -454,3 +456,42 @@ def test_image_buffers_match_the_declared_uint8_observation_space():
         handler.reset()
     assert handler.image_array.dtype == np.uint8
     assert handler.image_array.shape == (24, 32, 3)
+
+
+@pytest.mark.parametrize(
+    "cam_config,expected_shape",
+    [
+        ({"img_w": 2}, (4, 2, 3)),
+        ({"img_h": 3}, (3, 4, 3)),
+        ({"img_w": 2, "img_h": 3}, (3, 2, 3)),
+    ],
+    ids=["width-only", "height-only", "both-axes"],
+)
+def test_camera_overrides_keep_observation_space_and_frames_in_sync(cam_config, expected_shape):
+    """Each valid per-axis override must update the local declaration, buffer,
+    simulator config, and decoded frame shape together."""
+    conf = _conf(9091)
+    conf["cam_resolution"] = (4, 4, 3)
+    conf["cam_config"] = cam_config
+    handler = DonkeyUnitySimHandler(conf)
+    sent = []
+    handler.client = SimpleNamespace(
+        is_connected=lambda: True,
+        send_now=sent.append,
+        queue_message=lambda message: None,
+    )
+
+    with patch("gym_donkeycar.envs.donkey_sim.time.sleep"):
+        handler.send_config(conf)
+
+    assert handler.get_sensor_size() == expected_shape
+    assert handler.image_array.shape == expected_shape
+    assert handler.last_obs.shape == expected_shape
+    camera_message = next(message for message in sent if message["msg_type"] == "cam_config")
+    assert int(camera_message["img_w"]) == expected_shape[1]
+    assert int(camera_message["img_h"]) == expected_shape[0]
+
+    frame = json.loads(_telemetry_frame(w=expected_shape[1], h=expected_shape[0]).decode())
+    handler.on_telemetry(frame)
+    observation_space = spaces.Box(0, 255, shape=handler.get_sensor_size(), dtype=np.uint8)
+    assert observation_space.contains(handler.image_array)

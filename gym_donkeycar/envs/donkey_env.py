@@ -8,6 +8,7 @@ import logging
 import os
 import threading
 import time
+from numbers import Integral
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 import gymnasium as gym
@@ -107,61 +108,76 @@ class DonkeyEnv(gym.Env):
         # ensure defaults are supplied if missing.
         supply_defaults(conf)
 
+        frame_skip = conf["frame_skip"]
+        if isinstance(frame_skip, bool) or not isinstance(frame_skip, Integral) or frame_skip <= 0:
+            raise ValueError("frame_skip must be a positive integer")
+
         # set logging level
         logging.basicConfig(level=conf["log_level"])
 
         logger.debug("DEBUG ON")
         logger.debug(conf)
 
-        # start Unity simulation subprocess
-        self.proc = None
-        if "exe_path" in conf:
-            exe_path = conf["exe_path"]
-            if exe_path == "managed":
-                exe_path = self._prepare_managed_simulator(conf)
-                self._start_update_thread(conf)
-            self.proc = DonkeyUnityProcess()
-            # the unity sim server will bind to the host ip given
-            self.proc.start(
-                exe_path,
-                host="0.0.0.0",
-                port=conf["port"],
-                headless=conf["headless"],
-                extra_args=conf.get("sim_args"),
-                keep_graphics=conf.get("headless_keep_gfx", False),
+        try:
+            # start Unity simulation subprocess
+            self.proc = None
+            if "exe_path" in conf:
+                exe_path = conf["exe_path"]
+                if exe_path == "managed":
+                    exe_path = self._prepare_managed_simulator(conf)
+                    self._start_update_thread(conf)
+                self.proc = DonkeyUnityProcess()
+                # the unity sim server will bind to the host ip given
+                self.proc.start(
+                    exe_path,
+                    host="0.0.0.0",
+                    port=conf["port"],
+                    headless=conf["headless"],
+                    extra_args=conf.get("sim_args"),
+                    keep_graphics=conf.get("headless_keep_gfx", False),
+                )
+
+                # wait for simulator to startup and begin listening
+                time.sleep(conf["start_delay"])
+                child = self.proc.proc1
+                if child is not None and not self.proc.is_running:
+                    raise RuntimeError(f"Donkey simulator exited during startup with code {child.returncode}")
+
+            # start simulation com
+            self.viewer = DonkeyUnitySimContoller(conf=conf)
+
+            # Note: for some RL algorithms, it would be better to normalize the action space to [-1, 1]
+            # and then rescale to proper limtis
+            # steering and throttle
+            self.action_space = spaces.Box(
+                low=np.array([-float(conf["steer_limit"]), float(conf["throttle_min"])]),
+                high=np.array([float(conf["steer_limit"]), float(conf["throttle_max"])]),
+                dtype=np.float32,
             )
 
-            # wait for simulator to startup and begin listening
-            time.sleep(conf["start_delay"])
+            # Camera configuration is exchanged during the load handshake;
+            # wait before declaring the observation space so per-axis camera
+            # overrides are reflected in both the handler and the Gym Box.
+            self.viewer.wait_until_loaded()
 
-        # start simulation com
-        self.viewer = DonkeyUnitySimContoller(conf=conf)
+            # camera sensor data / state vector (RL state_obs 模式)
+            if conf["state_obs"]:
+                self.observation_space = spaces.Box(
+                    low=np.float32(-np.inf), high=np.float32(np.inf), shape=self.viewer.get_obs_size(), dtype=np.float32
+                )
+            else:
+                self.observation_space = spaces.Box(0, self.VAL_PER_PIXEL, self.viewer.get_sensor_size(), dtype=np.uint8)
 
-        # Note: for some RL algorithms, it would be better to normalize the action space to [-1, 1]
-        # and then rescale to proper limtis
-        # steering and throttle
-        self.action_space = spaces.Box(
-            low=np.array([-float(conf["steer_limit"]), float(conf["throttle_min"])]),
-            high=np.array([float(conf["steer_limit"]), float(conf["throttle_max"])]),
-            dtype=np.float32,
-        )
+            # Initialize numpy random generator
+            self.np_random = np.random.default_rng()
 
-        # camera sensor data / state vector (RL state_obs 模式)
-        if conf["state_obs"]:
-            self.observation_space = spaces.Box(
-                low=np.float32(-np.inf), high=np.float32(np.inf), shape=self.viewer.get_obs_size(), dtype=np.float32
-            )
-        else:
-            self.observation_space = spaces.Box(0, self.VAL_PER_PIXEL, self.viewer.get_sensor_size(), dtype=np.uint8)
-
-        # Initialize numpy random generator
-        self.np_random = np.random.default_rng()
-
-        # Frame Skipping
-        self.frame_skip = conf["frame_skip"]
-
-        # wait until the car is loaded in the scene
-        self.viewer.wait_until_loaded()
+            # Frame Skipping
+            self.frame_skip = frame_skip
+        except Exception:
+            # A retained exception traceback keeps this partially initialized
+            # instance alive, so cleanup must happen now rather than in __del__.
+            self.close()
+            raise
 
     def _prepare_managed_simulator(self, conf: Dict[str, Any]) -> str:
         """
@@ -185,6 +201,7 @@ class DonkeyEnv(gym.Env):
             repo=conf["sim_update_repo"],
             root=conf["sim_update_root"],
             cache_seconds=float(conf["sim_update_cache_hours"]) * 3600.0,
+            prerelease=True,
         )
         self.update_cache_hours = conf["sim_update_cache_hours"]
         self.update_keep_versions = conf["sim_update_keep_versions"]

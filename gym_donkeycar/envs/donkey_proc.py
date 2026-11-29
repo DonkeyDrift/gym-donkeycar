@@ -45,9 +45,22 @@ class DonkeyUnityProcess:
         if extra_args:
             port_args += list(extra_args)
 
-        # Launch Unity environment
-        self.proc1 = subprocess.Popen([sim_path] + port_args)
-        self.pid = self.proc1.pid
+        # A second launch must not overwrite the only handle to a live child.
+        # Reuse quit() so termination, timeout escalation, and state cleanup
+        # follow exactly the same path as explicit shutdown.
+        if self.proc1 is not None:
+            self.quit()
+
+        # Launch Unity environment and reject a child that has already exited.
+        # Keeping it would make is_running lie and let callers attempt to
+        # connect to a simulator that can never accept them.
+        child = subprocess.Popen([sim_path] + port_args)
+        returncode = child.poll()
+        if returncode is not None:
+            child.wait()
+            raise RuntimeError(f"Donkey simulator exited during startup with code {returncode}: {sim_path}")
+        self.proc1 = child
+        self.pid = child.pid
 
         print("donkey subprocess started")
 
