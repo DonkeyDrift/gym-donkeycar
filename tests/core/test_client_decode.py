@@ -8,7 +8,6 @@ chunk independently raises UnicodeDecodeError inside the reader thread,
 which SDClient reinterpreted as a connection loss and aborted the session.
 """
 
-import socket
 import threading
 
 import pytest

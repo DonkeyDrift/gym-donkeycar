@@ -9,8 +9,6 @@ failing cleanup step must not prevent the others -- a viewer.quit()
 failure used to skip proc.quit() entirely and leak the simulator process.
 """
 
-import pytest
-
 from gym_donkeycar.envs.donkey_env import DonkeyEnv
 
 

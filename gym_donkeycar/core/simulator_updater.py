@@ -41,7 +41,7 @@ import urllib.request
 import uuid
 import zipfile
 from dataclasses import dataclass
-from http.client import HTTPException, IncompleteRead
+from http.client import HTTPException
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
