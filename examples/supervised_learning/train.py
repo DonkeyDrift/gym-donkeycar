@@ -223,7 +223,7 @@ def go(model_name, epochs=50, inputs="./log/*.jpg", limit=None):
 
     print("steps_per_epoch", steps_per_epoch, "validation_steps", validation_steps)
 
-    history = model.fit_generator(
+    history = model.fit(
         train_generator,
         steps_per_epoch=steps_per_epoch,
         validation_data=validation_generator,
@@ -248,12 +248,17 @@ def go(model_name, epochs=50, inputs="./log/*.jpg", limit=None):
         print("problems with loss graph")
 
 
-if __name__ == "__main__":
+def build_parser():
     parser = argparse.ArgumentParser(description="train script")
     parser.add_argument("--model", type=str, help="model name")
     parser.add_argument("--epochs", type=int, default=conf.training_default_epochs, help="number of epochs")
-    parser.add_argument("--inputs", default="./log/*.jpg", help="input mask to gather images")
+    parser.add_argument("--inputs", default="./log/*.jpg", help="quoted input mask to gather images")
     parser.add_argument("--limit", type=int, default=None, help="max number of images to train with")
+    return parser
+
+
+if __name__ == "__main__":
+    parser = build_parser()
     args = parser.parse_args()
 
     go(args.model, epochs=args.epochs, limit=args.limit, inputs=args.inputs)

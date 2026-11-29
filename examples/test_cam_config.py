@@ -8,22 +8,21 @@ import numpy as np
 
 import gym_donkeycar  # noqa: F401
 
-if __name__ == "__main__":
-    # Initialize the donkey environment
-    # where env_name one of:
-    env_list = [
-        "donkey-warehouse-v0",
-        "donkey-generated-roads-v0",
-        "donkey-avc-sparkfun-v0",
-        "donkey-generated-track-v0",
-        "donkey-roboracingleague-track-v0",
-        "donkey-waveshare-v0",
-        "donkey-minimonaco-track-v0",
-        "donkey-warren-track-v0",
-        "donkey-thunderhill-track-v0",
-        "donkey-circuit-launch-track-v0",
-    ]
+ENV_LIST = [
+    "donkey-warehouse-v0",
+    "donkey-generated-roads-v0",
+    "donkey-avc-sparkfun-v0",
+    "donkey-generated-track-v0",
+    "donkey-roboracingleague-track-v0",
+    "donkey-waveshare-v0",
+    "donkey-minimonaco-track-v0",
+    "donkey-warren-track-v0",
+    "donkey-thunderhill-track-v0",
+    "donkey-circuit-launch-track-v0",
+]
 
+
+def build_parser():
     parser = argparse.ArgumentParser(description="gym_test")
     parser.add_argument(
         "--sim",
@@ -33,19 +32,19 @@ if __name__ == "__main__":
     )
     parser.add_argument("--port", type=int, default=9091, help="port to use for websockets")
     parser.add_argument(
-        "--env_name", type=str, default="donkey-warehouse-v0", help="name of donkey sim environment", choices=env_list
+        "--env_name", type=str, default="donkey-warehouse-v0", help="name of donkey sim environment", choices=ENV_LIST
     )
+    return parser
 
-    args = parser.parse_args()
 
+def run(env_name, sim, port):
     # SET UP ENVIRONMENT
-
     cam = (256, 256, 3)
 
     conf = {
-        "exe_path": args.sim,
+        "exe_path": sim,
         "host": "127.0.0.1",
-        "port": args.port,
+        "port": port,
         "body_style": "donkey",
         "body_rgb": (128, 128, 128),
         "car_name": "me",
@@ -60,34 +59,42 @@ if __name__ == "__main__":
         "img_d": cam[2],
     }
 
-    env = gym.make(args.env_name, conf=conf)
+    env = gym.make(env_name, conf=conf)
+    try:
+        print("Env cam size: {}".format(env.unwrapped.viewer.get_sensor_size()))
 
-    print("Env cam size: {}".format(env.unwrapped.viewer.get_sensor_size()))
+        speed = 0.5
+        steer = 0.0
 
-    speed = 0.5
-    steer = 0.0
-    max_steer = 1.0
+        # PLAY
+        obv, info = env.reset()
+        for t in range(100):
+            action = np.array([steer, speed])  # drive straight with small speed
+            try:
+                obv, _reward, terminated, truncated, info = env.step(action)
+            except Exception as ex:
+                print("Exception: {}".format(ex))
+                raise
 
-    # PLAY
-    obv, info = env.reset()
-    for t in range(100):
-        action = np.array([steer, speed])  # drive straight with small speed
-        try:
-            obv, reward, terminated, truncated, info = env.step(action)
-        except Exception as ex:
-            print("Exception: {}".format(ex))
+            if obv.shape != cam:
+                print("Invalid Image size: {}".format(obv.shape))
+            elif t == 10:
+                print("Actual camera size: {}".format(obv.shape))
 
-        if obv.shape != cam:
-            print("Invalid Image size: {}".format(obv.shape))
-        elif t == 10:
-            print("Actual camera size: {}".format(obv.shape))
+            done = terminated or truncated
+            # info["hit"] is a string: "none" normally, or the hit object's name.
+            if done or info["hit"] != "none":
+                obv, info = env.reset()
+                print("Exiting d/h: {}/{}".format(done, info["hit"]))
+                break
+    finally:
+        env.close()
 
-        done = terminated or truncated
-        # info["hit"] 是字符串:正常为 "none",碰撞时为碰撞对象名;
-        # `is True` 与字符串比较永远为 False,碰撞分支成了死代码。
-        if done or info["hit"] != "none":
-            obv, info = env.reset()
-            print("Exiting d/h: {}/{}".format(done, info["hit"]))
-            break
 
-    env.close()
+def main(argv=None):
+    args = build_parser().parse_args(argv)
+    run(args.env_name, args.sim, args.port)
+
+
+if __name__ == "__main__":
+    main()

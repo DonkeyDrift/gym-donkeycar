@@ -27,21 +27,35 @@ from gym_donkeycar.core.sim_client import SimClient
 class GifCreator(object):
     def __init__(self, filename):
         self.filename = filename
-        self.images = []
         self.every_nth_frame = 4
         self.i_frame = 0
+        self.num_images = 0
+        self.closed = False
+
+        try:
+            import imageio
+        except ImportError as exc:
+            raise RuntimeError("GIF output requires imageio. Install it with: python -m pip install imageio") from exc
+
+        self.writer = imageio.get_writer(filename, mode="I", fps=10)
 
     def add_image(self, image):
+        if self.closed:
+            raise RuntimeError("Cannot add images to a closed GIF writer")
+
         self.i_frame += 1
         if self.i_frame % self.every_nth_frame == 0:
-            self.images.append(image)
+            self.writer.append_data(image)
+            self.num_images += 1
 
     def close(self):
-        import imageio
+        if self.closed:
+            return
 
-        if len(self.images) > 0:
+        self.closed = True
+        if self.num_images > 0:
             print("writing movie", self.filename)
-            imageio.mimsave(self.filename, self.images)
+        self.writer.close()
 
 
 class DonkeySimMsgHandler(IMesgHandler):
@@ -92,7 +106,12 @@ class DonkeySimMsgHandler(IMesgHandler):
         res = []
         for iO, output in enumerate(outputs):
             if len(output.shape) == 2:
-                if iO == self.STEERING:
+                # The supervised model emits one (batch, 2) tensor containing
+                # continuous steering and throttle values. Categorical models
+                # retain the separate per-output bin layout below.
+                if iO == self.STEERING and output.shape[1] == 2:
+                    res.extend(float(value) for value in output[0])
+                elif iO == self.STEERING:
                     steering_angle = linear_unbin(output)
                     res.append(steering_angle)
                 elif iO == self.THROTTLE:
@@ -143,16 +162,25 @@ def go(filename, address, constant_throttle, gif):
         movie_handler = GifCreator(gif)
 
     # setup the server
-    handler = DonkeySimMsgHandler(model, constant_throttle, movie_handler)
-    client = SimClient(address, handler)
+    client = None
+    try:
+        handler = DonkeySimMsgHandler(model, constant_throttle, movie_handler)
+        client = SimClient(address, handler)
 
-    while client.is_connected():
+        while client.is_connected():
+            try:
+                time.sleep(1.0)
+            except KeyboardInterrupt:
+                # unless some hits Ctrl+C and then we get this interrupt
+                print("stopping")
+                break
+    finally:
         try:
-            time.sleep(1.0)
-        except KeyboardInterrupt:
-            # unless some hits Ctrl+C and then we get this interrupt
-            print("stopping")
-            break
+            if client is not None:
+                client.close()
+        finally:
+            if movie_handler is not None:
+                movie_handler.close()
 
 
 # ***** main loop *****
