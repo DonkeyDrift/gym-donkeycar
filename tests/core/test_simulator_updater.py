@@ -9,6 +9,7 @@ installed in every environment).  All tests are hermetic: an autouse fixture blo
 network access, and tests that exercise downloads or the GitHub API install fakes.
 """
 
+import errno
 import hashlib
 import importlib.util
 import io
@@ -23,6 +24,7 @@ import urllib.error
 import zipfile
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
+from types import SimpleNamespace
 
 import pytest
 
@@ -323,6 +325,30 @@ def test_fetch_latest_prerelease_picks_highest_semver_not_list_order(tmp_path, m
     assert release.tag == "v1.4.1"
 
 
+@pytest.mark.parametrize(
+    "tags, expected",
+    [
+        (["v1.9.9", "v2.0.0-rc.1"], "v2.0.0-rc.1"),
+        (["v1.4.9-rc.1", "v1.4.10-rc.1"], "v1.4.10-rc.1"),
+        (["v1.4.10-rc.2", "v1.4.10-rc.10"], "v1.4.10-rc.10"),
+        (["v1.4.10-rc.10", "v1.4.10-rc.alpha"], "v1.4.10-rc.alpha"),
+        (["v1.4.10-rc.alpha", "v1.4.10-rc.alpha.1"], "v1.4.10-rc.alpha.1"),
+        (["v1.4.10-rc.1", "v1.4.10"], "v1.4.10"),
+    ],
+)
+def test_fetch_latest_prerelease_uses_semver_precedence(tmp_path, monkeypatch, tags, expected):
+    payloads = []
+    for tag in tags:
+        payload = github_release_payload(tag=tag)
+        payload["prerelease"] = True
+        payloads.append(payload)
+    install_urlopen(monkeypatch, lambda request, timeout: FakeResponse(json.dumps(payloads).encode()))
+
+    release = su.SimulatorUpdater(root=str(tmp_path), platform="darwin", prerelease=True).fetch_latest()
+
+    assert release.tag == expected
+
+
 def test_fetch_latest_prerelease_skips_entries_without_platform_asset(tmp_path, monkeypatch):
     other = github_release_payload(tag="v2.0.0", asset_name="DonkeySimPS5.zip")
     other["prerelease"] = True
@@ -579,6 +605,30 @@ def test_check_for_update_newer_tag_available(tmp_path, monkeypatch):
     assert result.latest.tag == "v26.0.0"
 
 
+def test_check_for_update_older_release_is_not_an_update(tmp_path, monkeypatch):
+    payload = github_release_payload(tag="v1.9.9")
+    install_urlopen(monkeypatch, lambda request, timeout: FakeResponse(json.dumps(payload).encode()))
+    root = tmp_path
+    version_dir, executable = make_installed_version(root, "v2.0.0")
+    write_current_json(root, "v2.0.0", str(executable))
+
+    result = su.SimulatorUpdater(root=str(root)).check_for_update()
+
+    assert result.update_available is False
+
+
+def test_check_for_update_compares_prerelease_versions(tmp_path, monkeypatch):
+    payload = github_release_payload(tag="v1.4.10-rc.1")
+    install_urlopen(monkeypatch, lambda request, timeout: FakeResponse(json.dumps(payload).encode()))
+    root = tmp_path
+    version_dir, executable = make_installed_version(root, "v1.4.9-rc.1")
+    write_current_json(root, "v1.4.9-rc.1", str(executable))
+
+    result = su.SimulatorUpdater(root=str(root)).check_for_update()
+
+    assert result.update_available is True
+
+
 # ---------------------------------------------------------------------------
 # staging: digest requirements, download, resume, verification
 # ---------------------------------------------------------------------------
@@ -632,6 +682,90 @@ def test_stage_downloads_extracts_and_writes_staged_json(tmp_path, monkeypatch):
     assert json.loads((tmp_path / "staged.json").read_text())["tag"] == "v25.10.06"
     assert (tmp_path / "downloads" / "v25.10.06-DonkeySimMac.zip").is_file()
     assert (tmp_path / "updates.lock").exists()
+
+
+def test_stage_rejects_sanitized_tag_collision_with_installed_version(tmp_path, monkeypatch):
+    version_dir, _ = make_installed_version(tmp_path, "v1_2")
+    (version_dir / "PREEXISTING").write_text("keep me")
+    payload = mac_zip_bytes()
+    release = make_release(tag="v1/2", asset_size=len(payload), asset_sha256=digest_of(payload))
+    calls = install_urlopen(monkeypatch, lambda request, timeout: FakeResponse(payload))
+    updater = su.SimulatorUpdater(root=str(tmp_path), platform="darwin")
+
+    with pytest.raises(su.SimulatorUpdateError, match="collid"):
+        updater.stage_update(release)
+
+    assert calls == []
+    assert (version_dir / "PREEXISTING").read_text() == "keep me"
+    assert not (tmp_path / "staged.json").exists()
+
+
+def test_stage_allows_same_tag_installed_replacement(tmp_path, monkeypatch):
+    make_installed_version(tmp_path, "v1_2")
+    payload = mac_zip_bytes()
+    release = make_release(tag="v1_2", asset_size=len(payload), asset_sha256=digest_of(payload))
+    install_urlopen(monkeypatch, lambda request, timeout: FakeResponse(payload))
+
+    staged = su.SimulatorUpdater(root=str(tmp_path), platform="darwin").stage_update(release)
+
+    assert staged["tag"] == "v1_2"
+    assert pathlib.Path(staged["executable"]).is_file()
+
+
+def test_stage_rejects_sanitized_tag_collision_with_staged_version(tmp_path, monkeypatch):
+    payload = mac_zip_bytes()
+    release = make_release(tag="v1_2", asset_size=len(payload), asset_sha256=digest_of(payload))
+    install_urlopen(monkeypatch, lambda request, timeout: FakeResponse(payload))
+    updater = su.SimulatorUpdater(root=str(tmp_path), platform="darwin")
+    original = updater.stage_update(release)
+    original_pointer = (tmp_path / "staged.json").read_bytes()
+    calls = install_urlopen(monkeypatch, lambda request, timeout: FakeResponse(payload))
+    colliding = make_release(tag="v1/2", asset_size=len(payload), asset_sha256=digest_of(payload))
+
+    with pytest.raises(su.SimulatorUpdateError, match="collid"):
+        updater.stage_update(colliding)
+
+    assert calls == []
+    assert pathlib.Path(original["staging_dir"]).is_dir()
+    assert (tmp_path / "staged.json").read_bytes() == original_pointer
+
+
+def test_failed_restage_preserves_previous_staging_and_pointer(tmp_path, monkeypatch):
+    payload = mac_zip_bytes()
+    release = make_release(asset_size=len(payload), asset_sha256=digest_of(payload))
+    install_urlopen(monkeypatch, lambda request, timeout: FakeResponse(payload))
+    updater = su.SimulatorUpdater(root=str(tmp_path), platform="darwin")
+    original = updater.stage_update(release)
+    original_pointer = (tmp_path / "staged.json").read_bytes()
+
+    def fail_download(release, downloads_dir):
+        raise su.SimulatorDownloadError("replacement download failed")
+
+    monkeypatch.setattr(updater, "_download", fail_download)
+    with pytest.raises(su.SimulatorDownloadError, match="replacement download failed"):
+        updater.stage_update(release)
+
+    assert pathlib.Path(original["staging_dir"]).is_dir()
+    assert pathlib.Path(original["executable"]).is_file()
+    assert (tmp_path / "staged.json").read_bytes() == original_pointer
+
+
+def test_same_tag_restage_swaps_pointer_then_removes_old_staging(tmp_path, monkeypatch):
+    old_payload = mac_zip_bytes(content=b"#!/bin/sh\necho old\n")
+    old_release = make_release(asset_size=len(old_payload), asset_sha256=digest_of(old_payload))
+    install_urlopen(monkeypatch, lambda request, timeout: FakeResponse(old_payload))
+    updater = su.SimulatorUpdater(root=str(tmp_path), platform="darwin")
+    original = updater.stage_update(old_release)
+    new_payload = mac_zip_bytes(content=b"#!/bin/sh\necho new\n")
+    new_release = make_release(asset_size=len(new_payload), asset_sha256=digest_of(new_payload))
+    install_urlopen(monkeypatch, lambda request, timeout: FakeResponse(new_payload))
+
+    replacement = updater.stage_update(new_release)
+
+    assert replacement["staging_dir"] != original["staging_dir"]
+    assert pathlib.Path(replacement["executable"]).read_bytes() == b"#!/bin/sh\necho new\n"
+    assert json.loads((tmp_path / "staged.json").read_text())["staging_dir"] == replacement["staging_dir"]
+    assert not pathlib.Path(original["staging_dir"]).exists()
 
 
 def test_stage_resumes_interrupted_download(tmp_path, monkeypatch):
@@ -802,6 +936,26 @@ def test_extract_rejects_symlink_entries(tmp_path):
     assert not (tmp_path / "staging" / "DonkeySimMac" / "link.txt").exists()
 
 
+def test_extract_preserves_safe_helper_permissions(tmp_path):
+    zip_path = tmp_path / "modes.zip"
+    with zipfile.ZipFile(str(zip_path), "w") as archive:
+        helper = zipfile.ZipInfo("DonkeySimLinux/helper")
+        helper.create_system = 3
+        helper.external_attr = (stat.S_IFREG | 0o4751) << 16
+        archive.writestr(helper, b"#!/bin/sh\n")
+        data = zipfile.ZipInfo("DonkeySimLinux/data.txt")
+        data.create_system = 3
+        data.external_attr = (stat.S_IFREG | 0o640) << 16
+        archive.writestr(data, b"data")
+    staging = tmp_path / "staging"
+    staging.mkdir()
+
+    su.SimulatorUpdater(root=str(tmp_path))._extract(zip_path, staging)
+
+    assert stat.S_IMODE((staging / "DonkeySimLinux" / "helper").stat().st_mode) == 0o751
+    assert stat.S_IMODE((staging / "DonkeySimLinux" / "data.txt").stat().st_mode) == 0o640
+
+
 def test_stage_hostile_tag_cannot_escape_root(tmp_path, monkeypatch):
     payload = mac_zip_bytes()
     release = make_release(tag="../../evil", asset_size=len(payload), asset_sha256=digest_of(payload))
@@ -866,6 +1020,22 @@ def test_stage_windows_falls_back_to_any_donkey_sim_exe(tmp_path, monkeypatch):
     staged = updater.stage_update(release)
 
     assert staged["executable"].endswith("donkey_sim_launcher.exe")
+
+
+def test_stage_windows_rejects_archive_with_only_unrelated_exes(tmp_path, monkeypatch):
+    buffer = io.BytesIO()
+    with zipfile.ZipFile(buffer, "w") as archive:
+        archive.writestr("DonkeySimWin/UnityCrashHandler64.exe", b"x")
+    payload = buffer.getvalue()
+    release = make_release(asset_name="DonkeySimWin.zip", asset_size=len(payload), asset_sha256=digest_of(payload))
+    install_urlopen(monkeypatch, lambda request, timeout: FakeResponse(payload))
+    updater = su.SimulatorUpdater(root=str(tmp_path), platform="win32")
+
+    with pytest.raises(su.SimulatorUpdateError, match="Donkey Sim.exe"):
+        updater.stage_update(release)
+
+    assert not (tmp_path / "staged.json").exists()
+    assert not list(tmp_path.glob(".staging-*"))
 
 
 def test_stage_mac_discovers_renamed_app_bundle(tmp_path, monkeypatch):
@@ -1037,6 +1207,171 @@ def test_apply_reuses_existing_version_dir(tmp_path, monkeypatch):
     assert not list(tmp_path.glob(".staging-*"))
 
 
+@pytest.mark.parametrize("location", ["outside", "non-staging-root-child"])
+def test_apply_rejects_illegitimate_staging_directory(tmp_path, location):
+    root = tmp_path / "managed"
+    root.mkdir()
+    victim = tmp_path / "outside" if location == "outside" else root / "victim"
+    victim.mkdir()
+    executable = victim / "donkey_sim"
+    executable.write_bytes(b"keep me")
+    (root / "staged.json").write_text(json.dumps({"tag": "v1", "staging_dir": str(victim), "executable": str(executable)}))
+
+    with pytest.raises(su.SimulatorUpdateError, match="staging directory"):
+        su.SimulatorUpdater(root=str(root)).apply_staged_update()
+
+    assert executable.read_bytes() == b"keep me"
+    assert victim.is_dir()
+
+
+def test_apply_rejects_staging_symlink_to_outside_directory(tmp_path):
+    root = tmp_path / "managed"
+    root.mkdir()
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    executable = outside / "donkey_sim"
+    executable.write_bytes(b"keep me")
+    staging_link = root / ".staging-v1-abcdef"
+    try:
+        staging_link.symlink_to(outside, target_is_directory=True)
+    except (OSError, NotImplementedError):
+        pytest.skip("directory symlinks are unavailable")
+    (root / "staged.json").write_text(
+        json.dumps({"tag": "v1", "staging_dir": str(staging_link), "executable": str(executable)})
+    )
+
+    with pytest.raises(su.SimulatorUpdateError, match="staging directory"):
+        su.SimulatorUpdater(root=str(root)).apply_staged_update()
+
+    assert executable.read_bytes() == b"keep me"
+    assert staging_link.is_symlink()
+
+
+def test_apply_rejects_staged_executable_symlink_escape(tmp_path):
+    root = tmp_path / "managed"
+    staging_dir = root / ".staging-v1-abcdef"
+    staging_dir.mkdir(parents=True)
+    outside = tmp_path / "outside-donkey_sim"
+    outside.write_bytes(b"keep me")
+    executable_link = staging_dir / "donkey_sim"
+    try:
+        executable_link.symlink_to(outside)
+    except (OSError, NotImplementedError):
+        pytest.skip("file symlinks are unavailable")
+    (root / "staged.json").write_text(
+        json.dumps({"tag": "v1", "staging_dir": str(staging_dir), "executable": str(executable_link)})
+    )
+
+    with pytest.raises(su.SimulatorUpdateError, match="escapes"):
+        su.SimulatorUpdater(root=str(root)).apply_staged_update()
+
+    assert outside.read_bytes() == b"keep me"
+    assert executable_link.is_symlink()
+
+
+def test_apply_rejects_colliding_installed_tag(tmp_path, monkeypatch):
+    updater = _stage_via_fake(tmp_path, monkeypatch, tag="v1/2")
+    staged = json.loads((tmp_path / "staged.json").read_text())
+    version_dir, _ = make_installed_version(tmp_path, "v1_2")
+    (version_dir / "PREEXISTING").write_text("keep me")
+
+    with pytest.raises(su.SimulatorUpdateError, match="collid"):
+        updater.apply_staged_update()
+
+    assert (version_dir / "PREEXISTING").read_text() == "keep me"
+    assert pathlib.Path(staged["staging_dir"]).is_dir()
+    assert not (tmp_path / "current.json").exists()
+
+
+def test_apply_rolls_back_move_when_current_write_fails(tmp_path, monkeypatch):
+    updater = _stage_via_fake(tmp_path, monkeypatch)
+    staged = json.loads((tmp_path / "staged.json").read_text())
+    staging_dir = pathlib.Path(staged["staging_dir"])
+    target = tmp_path / "versions" / "v25.10.06"
+    original_atomic_write = su._atomic_write_json
+
+    def fail_current(path, data):
+        if path == updater.current_path:
+            raise su.SimulatorUpdateError("cannot write current.json: injected failure")
+        return original_atomic_write(path, data)
+
+    monkeypatch.setattr(su, "_atomic_write_json", fail_current)
+    with pytest.raises(su.SimulatorUpdateError, match="current.json"):
+        updater.apply_staged_update()
+
+    assert not target.exists()
+    assert staging_dir.is_dir()
+    assert pathlib.Path(staged["executable"]).is_file()
+    assert json.loads((tmp_path / "staged.json").read_text())["staging_dir"] == str(staging_dir)
+    assert not (tmp_path / "current.json").exists()
+
+    monkeypatch.setattr(su, "_atomic_write_json", original_atomic_write)
+    record = updater.apply_staged_update()
+    assert record.tag == "v25.10.06"
+    assert target.is_dir()
+    assert not (tmp_path / "staged.json").exists()
+
+
+def test_apply_keeps_staging_when_reusing_target_and_current_write_fails(tmp_path, monkeypatch):
+    updater = _stage_via_fake(tmp_path, monkeypatch)
+    staged = json.loads((tmp_path / "staged.json").read_text())
+    staging_dir = pathlib.Path(staged["staging_dir"])
+    make_installed_version(tmp_path, "v25.10.06")
+    original_atomic_write = su._atomic_write_json
+
+    def fail_current(path, data):
+        if path == updater.current_path:
+            raise su.SimulatorUpdateError("cannot write current.json: injected failure")
+        return original_atomic_write(path, data)
+
+    monkeypatch.setattr(su, "_atomic_write_json", fail_current)
+    with pytest.raises(su.SimulatorUpdateError, match="current.json"):
+        updater.apply_staged_update()
+
+    assert staging_dir.is_dir()
+    assert (tmp_path / "staged.json").is_file()
+    assert not (tmp_path / "current.json").exists()
+
+    monkeypatch.setattr(su, "_atomic_write_json", original_atomic_write)
+    record = updater.apply_staged_update()
+    assert record.tag == "v25.10.06"
+    assert not staging_dir.exists()
+    assert not (tmp_path / "staged.json").exists()
+
+
+def test_apply_repairs_metadata_when_move_rollback_fails(tmp_path, monkeypatch):
+    updater = _stage_via_fake(tmp_path, monkeypatch)
+    staged = json.loads((tmp_path / "staged.json").read_text())
+    staging_dir = pathlib.Path(staged["staging_dir"])
+    target = tmp_path / "versions" / "v25.10.06"
+    original_atomic_write = su._atomic_write_json
+    original_replace = su.os.replace
+
+    def fail_current(path, data):
+        if path == updater.current_path:
+            raise su.SimulatorUpdateError("cannot write current.json: injected failure")
+        return original_atomic_write(path, data)
+
+    def fail_rollback(source, destination):
+        if pathlib.Path(source) == target and pathlib.Path(destination) == staging_dir:
+            raise OSError("injected rollback failure")
+        return original_replace(source, destination)
+
+    monkeypatch.setattr(su, "_atomic_write_json", fail_current)
+    monkeypatch.setattr(su.os, "replace", fail_rollback)
+    with pytest.raises(su.SimulatorUpdateError, match="use_version"):
+        updater.apply_staged_update()
+
+    assert target.is_dir()
+    assert not staging_dir.exists()
+    assert not (tmp_path / "staged.json").exists()
+
+    monkeypatch.setattr(su, "_atomic_write_json", original_atomic_write)
+    record = updater.use_version("v25.10.06")
+    assert record.executable.startswith(str(target))
+    assert updater.get_installed().tag == "v25.10.06"
+
+
 def test_apply_without_staged_raises(tmp_path):
     updater = su.SimulatorUpdater(root=str(tmp_path))
     with pytest.raises(su.SimulatorUpdateError, match="no staged update"):
@@ -1139,6 +1474,17 @@ def test_use_version_rejects_traversal_tag(tmp_path):
     assert not (root / "versions" / "etc").exists()
 
 
+def test_use_version_rejects_sanitized_tag_collision(tmp_path):
+    version_dir, _ = make_installed_version(tmp_path, "v1_2")
+    updater = su.SimulatorUpdater(root=str(tmp_path))
+
+    with pytest.raises(su.SimulatorUpdateError, match="collid"):
+        updater.use_version("v1/2")
+
+    assert version_dir.is_dir()
+    assert not (tmp_path / "current.json").exists()
+
+
 # ---------------------------------------------------------------------------
 # sanitize_tag
 # ---------------------------------------------------------------------------
@@ -1231,6 +1577,36 @@ def test_clean_removes_orphan_staging_dirs(tmp_path):
     assert not orphan.exists()
 
 
+def test_clean_raises_when_version_removal_fails(tmp_path, monkeypatch):
+    root = tmp_path
+    old, new = _make_version_dirs(root, ["v1", "v2"])
+    os.utime(str(old), (time.time() - 200, time.time() - 200))
+    os.utime(str(new), (time.time() - 100, time.time() - 100))
+
+    def fail_rmtree(path, *args, **kwargs):
+        raise OSError("injected deletion failure")
+
+    monkeypatch.setattr(su.shutil, "rmtree", fail_rmtree)
+    with pytest.raises(su.SimulatorUpdateError, match="cannot remove"):
+        su.SimulatorUpdater(root=str(root)).clean(keep_versions=1)
+
+    assert old.is_dir()
+
+
+def test_clean_raises_when_orphan_staging_removal_fails(tmp_path, monkeypatch):
+    orphan = tmp_path / ".staging-v9-abcdef"
+    orphan.mkdir()
+
+    def fail_rmtree(path, *args, **kwargs):
+        raise OSError("injected deletion failure")
+
+    monkeypatch.setattr(su.shutil, "rmtree", fail_rmtree)
+    with pytest.raises(su.SimulatorUpdateError, match="cannot remove"):
+        su.SimulatorUpdater(root=str(tmp_path)).clean(keep_versions=2)
+
+    assert orphan.is_dir()
+
+
 def test_clean_invalid_keep_raises(tmp_path):
     updater = su.SimulatorUpdater(root=str(tmp_path))
     for bad in (0, -1, True, "2"):
@@ -1304,6 +1680,48 @@ def test_lock_released_after_failed_stage(tmp_path, monkeypatch):
         fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
     finally:
         lock_file.close()
+
+
+def test_windows_lock_retries_contention_errors(tmp_path, monkeypatch):
+    lock_calls = []
+    sleeps = []
+
+    def locking(fd, mode, count):
+        lock_calls.append(mode)
+        if mode == 1 and lock_calls.count(1) == 1:
+            raise OSError(errno.EACCES, "lock contention")
+
+    fake_msvcrt = SimpleNamespace(locking=locking, LK_NBLCK=1, LK_UNLCK=2)
+    monkeypatch.setattr(su, "msvcrt", fake_msvcrt, raising=False)
+    monkeypatch.setattr(su, "os", SimpleNamespace(name="nt", fstat=os.fstat))
+    monkeypatch.setattr(su.time, "sleep", lambda seconds: sleeps.append(seconds))
+
+    with su._FileLock(tmp_path / "updates.lock"):
+        pass
+
+    assert lock_calls == [1, 1, 2]
+    assert sleeps == [0.25]
+
+
+def test_windows_lock_raises_non_contention_errors_immediately(tmp_path, monkeypatch):
+    lock_calls = []
+    sleeps = []
+
+    def locking(fd, mode, count):
+        lock_calls.append(mode)
+        raise OSError(errno.EIO, "lock device failure")
+
+    fake_msvcrt = SimpleNamespace(locking=locking, LK_NBLCK=1, LK_UNLCK=2)
+    monkeypatch.setattr(su, "msvcrt", fake_msvcrt, raising=False)
+    monkeypatch.setattr(su, "os", SimpleNamespace(name="nt", fstat=os.fstat))
+    monkeypatch.setattr(su.time, "sleep", lambda seconds: sleeps.append(seconds))
+
+    with pytest.raises(OSError, match="lock device failure"):
+        with su._FileLock(tmp_path / "updates.lock"):
+            pass
+
+    assert lock_calls == [1]
+    assert sleeps == []
 
 
 # ---------------------------------------------------------------------------

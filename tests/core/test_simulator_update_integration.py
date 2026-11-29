@@ -96,7 +96,9 @@ def test_managed_off_applies_staged_then_resolves_and_starts(env_mocks):
 
         # staged update is applied before the executable is resolved
         assert order.mock_calls == [mock.call.apply_staged(), mock.call.resolve(root=SIM_ROOT)]
-        updater_cls.assert_called_once_with(repo="DonkeyDrift/gym-donkeycar", root=SIM_ROOT, cache_seconds=86400.0)
+        updater_cls.assert_called_once_with(
+            repo="DonkeyDrift/gym-donkeycar", root=SIM_ROOT, cache_seconds=86400.0, prerelease=True
+        )
         updater_cls.return_value.clean.assert_called_once_with(keep_versions=2)
         assert env.updater is updater_cls.return_value
         assert proc_cls.return_value.start.call_args.args[0] == SIM_PATH
@@ -104,6 +106,38 @@ def test_managed_off_applies_staged_then_resolves_and_starts(env_mocks):
         updater_cls.return_value.check_for_update.assert_not_called()
         # mode off: no background worker
         assert env.update_thread is None
+        env.close()
+
+
+def test_managed_updater_fetches_prerelease_endpoint(env_mocks, tmp_path):
+    """Managed simulators are published as pre-releases, so the environment's
+    updater must enumerate /releases rather than query /releases/latest."""
+    with mock.patch(f"{UPDATER_MODULE}.resolve_managed_executable", return_value=SIM_PATH):
+        env = DonkeyEnv(level="warehouse", conf=make_conf(sim_update_root=str(tmp_path)))
+
+        assert env.updater.prerelease is True
+        asset_name = env.updater._asset_name()
+        payload = [
+            {
+                "tag_name": "v9.9.9",
+                "prerelease": True,
+                "assets": [
+                    {
+                        "name": asset_name,
+                        "browser_download_url": "https://example.invalid/DonkeySim.zip",
+                        "size": 1,
+                    }
+                ],
+            }
+        ]
+        # Release sorting has its own updater tests; isolate endpoint selection.
+        with mock.patch(f"{UPDATER_MODULE}._tag_sort_key", return_value=(0, (0, 0, 0), "")), mock.patch.object(
+            env.updater, "_fetch_api_json", return_value=payload
+        ) as fetch:
+            release = env.updater.fetch_latest(force=True)
+
+        fetch.assert_called_once_with("https://api.github.com/repos/DonkeyDrift/gym-donkeycar/releases?per_page=30")
+        assert release.tag == "v9.9.9"
         env.close()
 
 
@@ -384,3 +418,34 @@ def test_proc_quit_kills_only_after_grace_timeout():
     assert proc.proc1 is None
     assert proc.pid is None
     assert proc.is_running is False
+
+
+def test_proc_start_rejects_immediately_exited_child():
+    fake = FakeProc()
+    fake.returncode = 1
+    with mock.patch("gym_donkeycar.envs.donkey_proc.subprocess.Popen", return_value=fake), mock.patch(
+        "gym_donkeycar.envs.donkey_proc.os.path.exists", return_value=True
+    ):
+        proc = DonkeyUnityProcess()
+        with pytest.raises(RuntimeError, match="exited during startup with code 1"):
+            proc.start("/fake/donkey_sim")
+
+    assert fake.calls == [("wait", None)]
+    assert proc.proc1 is None
+    assert proc.pid is None
+
+
+def test_proc_repeated_start_terminates_previous_child():
+    first = FakeProc(pid=4242)
+    second = FakeProc(pid=4243)
+    with mock.patch("gym_donkeycar.envs.donkey_proc.subprocess.Popen", side_effect=[first, second]), mock.patch(
+        "gym_donkeycar.envs.donkey_proc.os.path.exists", return_value=True
+    ):
+        proc = DonkeyUnityProcess()
+        proc.start("/fake/donkey_sim")
+        proc.start("/fake/donkey_sim")
+
+    assert first.calls == ["terminate", ("wait", 5.0)]
+    assert proc.proc1 is second
+    assert proc.pid == 4243
+    assert proc.is_running is True

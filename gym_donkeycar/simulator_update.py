@@ -23,6 +23,7 @@ from gym_donkeycar.core.simulator_updater import (
     DEFAULT_SIMULATOR_UPDATE_REPO,
     SimulatorUpdater,
     resolve_managed_executable,
+    sanitize_tag,
     wait_for_pid,
 )
 
@@ -282,7 +283,9 @@ def _run_dry_run(args) -> int:
     else:
         size_text = str(size) if size is not None else "unknown"
     print("size:    {}".format(size_text))
-    print("target:  {}".format(target or os.path.join(args.root, str(latest or "unknown"))))
+    if not target:
+        target = os.path.join(args.root, "versions", sanitize_tag(latest or "unknown"))
+    print("target:  {}".format(target))
     return 0
 
 

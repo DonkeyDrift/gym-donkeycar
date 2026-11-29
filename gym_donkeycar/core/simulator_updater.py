@@ -26,6 +26,7 @@ atomically rewrites ``current.json``.
 """
 
 import datetime
+import errno
 import hashlib
 import json
 import logging
@@ -60,7 +61,9 @@ _API_LATEST_URL = "https://api.github.com/repos/{repo}/releases/latest"
 _API_RELEASES_URL = "https://api.github.com/repos/{repo}/releases?per_page=30"
 _USER_AGENT = "gym-donkeycar-simulator-updater/1.0 (+https://github.com/DonkeyDrift/gym-donkeycar)"
 _VERSION_METADATA_NAME = "version.json"
-_TAG_VERSION_RE = re.compile(r"^v?(\d+)\.(\d+)\.(\d+)$")
+_SEMVER_RE = re.compile(
+    r"^v?(\d+)\.(\d+)\.(\d+)" r"(?:-([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?" r"(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$"
+)
 
 _PLATFORM_ASSET_NAMES = {
     "darwin": "DonkeySimMac.zip",
@@ -137,21 +140,51 @@ def _silent_unlink(path: Path) -> None:
         pass
 
 
-def _tag_sort_key(entry: Any) -> tuple:
-    """Comparable key for a release entry's tag: semantic triple when parseable."""
-    tag = entry.get("tag_name") if isinstance(entry, dict) else None
+def _is_windows_lock_contention(exc: OSError) -> bool:
+    return exc.errno in (errno.EACCES, errno.EAGAIN) or getattr(exc, "winerror", None) == 33
+
+
+def _parse_semver(tag: Any) -> Optional[tuple]:
+    """Return a SemVer precedence key, accepting the project's legacy zero-padded core."""
     if not isinstance(tag, str):
-        return (-1, (0, 0, 0), "")
-    match = _TAG_VERSION_RE.match(tag.strip())
+        return None
+    match = _SEMVER_RE.match(tag.strip())
     if match is None:
-        return (0, (0, 0, 0), tag)
-    parts = []
-    for part in match.groups():
-        try:
-            parts.append(int(part))
-        except (TypeError, ValueError):
-            parts.append(0)
-    return (1, tuple(parts), tag)
+        return None
+    core = tuple(int(part) for part in match.groups()[:3])
+    prerelease = match.group(4)
+    if prerelease is None:
+        return (core, 1, ())
+    identifiers = []
+    for identifier in prerelease.split("."):
+        if identifier.isdigit():
+            if len(identifier) > 1 and identifier.startswith("0"):
+                return None
+            identifiers.append((0, int(identifier)))
+        else:
+            identifiers.append((1, identifier))
+    return (core, 0, tuple(identifiers))
+
+
+def _tag_sort_key(entry: Any) -> tuple:
+    """Comparable key for a release entry's tag using SemVer precedence when parseable."""
+    tag = entry.get("tag_name") if isinstance(entry, dict) else None
+    parsed = _parse_semver(tag)
+    if parsed is None:
+        return (0, (), tag if isinstance(tag, str) else "")
+    return (1, parsed, tag)
+
+
+def _version_is_newer(candidate: str, installed: str) -> bool:
+    """Return whether ``candidate`` has higher SemVer precedence than ``installed``."""
+    if candidate == installed:
+        return False
+    candidate_key = _parse_semver(candidate)
+    installed_key = _parse_semver(installed)
+    if candidate_key is not None and installed_key is not None:
+        return candidate_key > installed_key
+    # Preserve the historical behavior for non-version tags, where no ordering is defined.
+    return True
 
 
 def sanitize_tag(tag: Any) -> str:
@@ -338,7 +371,10 @@ class _FileLock:
                 try:
                     locking(self._fh.fileno(), lock_nonblocking, 1)
                     break
-                except OSError:
+                except OSError as exc:
+                    if not _is_windows_lock_contention(exc):
+                        self._fh.close()
+                        raise
                     time.sleep(0.25)
         else:
             fcntl.flock(self._fh.fileno(), fcntl.LOCK_EX)
@@ -419,6 +455,104 @@ class SimulatorUpdater:
         self.root.mkdir(parents=True, exist_ok=True)
         self.versions_dir.mkdir(exist_ok=True)
         self.downloads_dir.mkdir(exist_ok=True)
+
+    def _installed_tag_for_target(self, target: Path) -> Optional[str]:
+        metadata_path = target / _VERSION_METADATA_NAME
+        if metadata_path.exists():
+            data = _load_json_file(metadata_path)
+            tag = data.get("tag")
+            if isinstance(tag, str) and tag.strip():
+                return tag
+        current_tag = self._read_optional_tag(self.current_path)
+        if current_tag is not None and sanitize_tag(current_tag) == target.name:
+            return current_tag
+        return None
+
+    def _check_tag_collision(self, tag: str, safe_tag: str, target: Path) -> None:
+        """Refuse to reuse a sanitized directory that belongs to a different tag."""
+        other_tags = [self._read_optional_tag(self.current_path)]
+        staged_tag, _ = self._read_optional_staged()
+        other_tags.append(staged_tag)
+        for other_tag in other_tags:
+            if other_tag is not None and other_tag != tag and sanitize_tag(other_tag) == safe_tag:
+                raise SimulatorUpdateError(
+                    "simulator version tag %r collides with installed or staged tag %r at %s" % (tag, other_tag, target)
+                )
+        if target.is_symlink():
+            raise SimulatorUpdateError("installed version path is a symbolic link, refusing: %s" % target)
+        if target.is_dir():
+            installed_tag = self._installed_tag_for_target(target)
+            if installed_tag is not None and installed_tag != tag:
+                raise SimulatorUpdateError(
+                    "simulator version tag %r collides with installed tag %r at %s" % (tag, installed_tag, target)
+                )
+            if installed_tag is None and target.name != tag:
+                raise SimulatorUpdateError(
+                    "simulator version tag %r collides with an unverified installed directory at %s" % (tag, target)
+                )
+
+    def _validated_staging_dir(self, staged: Dict[str, Any]) -> Path:
+        raw_path = Path(staged["staging_dir"])
+        if not raw_path.is_absolute():
+            raise SimulatorUpdateError("staging directory must be an absolute managed path: %s" % raw_path)
+        try:
+            staging_dir = raw_path.resolve()
+            root = self.root.resolve()
+        except (OSError, RuntimeError) as exc:
+            raise SimulatorUpdateError("cannot resolve staging directory %s: %s" % (raw_path, exc)) from exc
+        if staging_dir.parent != root or not staging_dir.name.startswith(".staging-"):
+            raise SimulatorUpdateError("staging directory is outside the managed staging root: %s" % raw_path)
+        if not staging_dir.is_dir():
+            raise SimulatorUpdateError("staging directory is missing: %s" % staging_dir)
+        return staging_dir
+
+    def _validated_staged_executable(self, staged: Dict[str, Any], staging_dir: Path) -> Tuple[Path, Path]:
+        raw_path = Path(staged["executable"])
+        if not raw_path.is_absolute():
+            raise SimulatorUpdateError("staged executable must be an absolute managed path: %s" % raw_path)
+        try:
+            executable = raw_path.resolve()
+        except (OSError, RuntimeError) as exc:
+            raise SimulatorUpdateError("cannot resolve staged executable %s: %s" % (raw_path, exc)) from exc
+        try:
+            relative = executable.relative_to(staging_dir)
+        except ValueError as exc:
+            raise SimulatorUpdateError("staged executable escapes the staging directory: %s" % raw_path) from exc
+        return executable, relative
+
+    def _cleanup_staging_dirs(self, safe_tag: str, keep: Path) -> None:
+        prefix = ".staging-%s-" % safe_tag
+        try:
+            root = self.root.resolve()
+            leftovers = list(self.root.glob("%s*" % prefix))
+        except OSError as exc:
+            logger.warning("cannot enumerate superseded staging directories: %s", exc)
+            return
+        for leftover in leftovers:
+            try:
+                resolved = leftover.resolve()
+                if resolved == keep or resolved.parent != root or not resolved.name.startswith(prefix):
+                    continue
+                if leftover.is_symlink() or not leftover.is_dir():
+                    continue
+            except (OSError, RuntimeError):
+                continue
+            try:
+                shutil.rmtree(str(leftover))
+            except OSError as exc:
+                logger.warning("cannot remove superseded staging directory %s: %s", leftover, exc)
+
+    def _rollback_staging_move(self, target: Path, staging_dir: Path, tag: str) -> None:
+        try:
+            os.replace(str(target), str(staging_dir))
+        except OSError as exc:
+            # The installed directory is still usable through use_version(); do not leave
+            # staged.json claiming that a movable staging directory exists.
+            _silent_unlink(self.staged_path)
+            raise SimulatorUpdateError(
+                "update was installed at %s but staged metadata could not be restored; "
+                "recover with use_version(%r): %s" % (target, tag, exc)
+            ) from exc
 
     def _asset_name(self) -> str:
         try:
@@ -606,7 +740,7 @@ class SimulatorUpdater:
         """Compare the installed version with the latest release (network unless cached)."""
         installed = self.get_installed()
         latest = self.fetch_latest(force=force)
-        update_available = installed is None or installed.tag != latest.tag
+        update_available = installed is None or _version_is_newer(latest.tag, installed.tag)
         return UpdateCheck(installed=installed, latest=latest, update_available=update_available, checked_at=_now_iso())
 
     def _verify_file(self, path: Path, digest_hex: str, expected_size: int) -> bool:
@@ -756,6 +890,9 @@ class SimulatorUpdater:
                 try:
                     with archive.open(info) as src, open(str(target), "wb") as dst:
                         shutil.copyfileobj(src, dst)
+                    permissions = (info.external_attr >> 16) & 0o777
+                    if permissions:
+                        os.chmod(str(target), permissions)
                 except (RuntimeError, OSError, zipfile.BadZipFile) as exc:
                     raise SimulatorUpdateError("failed to extract %r: %s" % (info.filename, exc)) from exc
 
@@ -786,8 +923,6 @@ class SimulatorUpdater:
             if donkey_exes:
                 preferred = [path for path in donkey_exes if _normalized_sim_name(path.name) == "donkey_sim.exe"]
                 return (preferred or donkey_exes)[0]
-            if executables:
-                return executables[0]
             raise SimulatorUpdateError("no Donkey Sim.exe or donkey_sim.exe executable found in the downloaded archive")
         if platform in ("linux", "linux2"):
             candidates = []
@@ -817,10 +952,8 @@ class SimulatorUpdater:
 
     def _stage_locked(self, release: SimulatorRelease) -> Dict[str, Any]:
         safe_tag = sanitize_tag(release.tag)
+        self._check_tag_collision(release.tag, safe_tag, self.versions_dir / safe_tag)
         staging_dir = self.root / (".staging-%s-%s" % (safe_tag, uuid.uuid4().hex))
-        for leftover in self.root.glob(".staging-%s-*" % safe_tag):
-            if leftover.is_dir():
-                shutil.rmtree(str(leftover), ignore_errors=True)
         zip_path = self._download(release, self.downloads_dir)
         try:
             staging_dir.mkdir(parents=True)
@@ -841,7 +974,9 @@ class SimulatorUpdater:
                 "staging_dir": str(staging_dir),
                 "staged_at": _now_iso(),
             }
+            resolved_staging_dir = staging_dir.resolve()
             _atomic_write_json(self.staged_path, staged)
+            self._cleanup_staging_dirs(safe_tag, resolved_staging_dir)
             return dict(staged)
         except SimulatorUpdateError:
             shutil.rmtree(str(staging_dir), ignore_errors=True)
@@ -893,42 +1028,49 @@ class SimulatorUpdater:
             staged = self._load_staged()
             tag = staged["tag"]
             safe_tag = sanitize_tag(tag)
-            staging_dir = Path(staged["staging_dir"])
-            executable = Path(staged["executable"])
-            if not staging_dir.is_dir():
-                raise SimulatorUpdateError("staging directory is missing: %s" % staging_dir)
-            try:
-                executable.relative_to(staging_dir)
-            except ValueError as exc:
-                raise SimulatorUpdateError("staged executable escapes the staging directory: %s" % executable) from exc
+            if staged.get("safe_tag") not in (None, safe_tag):
+                raise SimulatorUpdateError("staged.json has a mismatched safe_tag for version %r" % tag)
+            staging_dir = self._validated_staging_dir(staged)
+            executable, relative_executable = self._validated_staged_executable(staged, staging_dir)
+            target = self.versions_dir / safe_tag
+            self._check_tag_collision(tag, safe_tag, target)
             if pid is not None and not wait_for_pid(pid, timeout=timeout):
                 raise SimulatorUpdateError("simulator process %s is still running; cannot apply the update" % pid)
-            target = self.versions_dir / safe_tag
             installed_at = _now_iso()
-            if target.is_dir():
-                executable = self._find_executable(target)
-                self._write_version_metadata(target, staged, installed_at)
+            moved = False
+            try:
+                if target.is_dir():
+                    executable = self._find_executable(target)
+                    self._write_version_metadata(target, staged, installed_at)
+                else:
+                    if not executable.is_file():
+                        raise SimulatorUpdateError("staged executable is missing: %s" % executable)
+                    # Write metadata before the move so a metadata failure cannot strand the
+                    # staged pointer after the directory has changed locations.
+                    self._write_version_metadata(staging_dir, staged, installed_at)
+                    try:
+                        os.replace(str(staging_dir), str(target))
+                    except OSError as exc:
+                        raise SimulatorUpdateError("cannot move staged update into place: %s" % exc) from exc
+                    moved = True
+                    executable = target / relative_executable
+                    if not executable.is_file():
+                        raise SimulatorUpdateError("staged executable is missing after install: %s" % executable)
+                record = InstalledSimulator(
+                    tag=tag,
+                    executable=str(executable),
+                    asset_name=staged["asset_name"],
+                    asset_sha256=staged["asset_sha256"],
+                    asset_size=int(staged["asset_size"]),
+                    installed_at=installed_at,
+                )
+                _atomic_write_json(self.current_path, _installed_to_dict(record))
+            except Exception:
+                if moved:
+                    self._rollback_staging_move(target, staging_dir, tag)
+                raise
+            if staging_dir.is_dir():
                 shutil.rmtree(str(staging_dir), ignore_errors=True)
-            else:
-                if not executable.is_file():
-                    raise SimulatorUpdateError("staged executable is missing: %s" % executable)
-                try:
-                    os.replace(str(staging_dir), str(target))
-                except OSError as exc:
-                    raise SimulatorUpdateError("cannot move staged update into place: %s" % exc) from exc
-                executable = target / executable.relative_to(staging_dir)
-                if not executable.is_file():
-                    raise SimulatorUpdateError("staged executable is missing after install: %s" % executable)
-                self._write_version_metadata(target, staged, installed_at)
-            record = InstalledSimulator(
-                tag=tag,
-                executable=str(executable),
-                asset_name=staged["asset_name"],
-                asset_sha256=staged["asset_sha256"],
-                asset_size=int(staged["asset_size"]),
-                installed_at=installed_at,
-            )
-            _atomic_write_json(self.current_path, _installed_to_dict(record))
             _silent_unlink(self.staged_path)
             return record
 
@@ -947,6 +1089,7 @@ class SimulatorUpdater:
             target = self.versions_dir / safe_tag
             if not target.is_dir():
                 raise SimulatorUpdateError("simulator version %r is not installed (looked in %s)" % (tag, target))
+            self._check_tag_collision(tag, safe_tag, target)
             executable = self._find_executable(target)
             metadata = {}
             metadata_path = target / _VERSION_METADATA_NAME
@@ -996,11 +1139,17 @@ class SimulatorUpdater:
                 if quota > 0:
                     quota -= 1
                     continue
-                shutil.rmtree(str(path), ignore_errors=True)
+                try:
+                    shutil.rmtree(str(path))
+                except OSError as exc:
+                    raise SimulatorUpdateError("cannot remove old simulator version %s: %s" % (path, exc)) from exc
                 removed.append(path.name)
             for staging in self.root.glob(".staging-*"):
                 if staging.is_dir() and str(staging) != staged_dir:
-                    shutil.rmtree(str(staging), ignore_errors=True)
+                    try:
+                        shutil.rmtree(str(staging))
+                    except OSError as exc:
+                        raise SimulatorUpdateError("cannot remove orphaned staging directory %s: %s" % (staging, exc)) from exc
             return removed
 
     def _read_optional_tag(self, path: Path) -> Optional[str]:

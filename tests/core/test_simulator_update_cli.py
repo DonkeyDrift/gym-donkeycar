@@ -19,6 +19,7 @@ _core_updater_stub = types.ModuleType("gym_donkeycar.core.simulator_updater")
 _core_updater_stub.DEFAULT_SIMULATOR_UPDATE_REPO = "DonkeyDrift/gym-donkeycar"
 _core_updater_stub.SimulatorUpdater = object
 _core_updater_stub.resolve_managed_executable = None
+_core_updater_stub.sanitize_tag = lambda tag: tag.replace("/", "_")
 _core_updater_stub.wait_for_pid = None
 
 # Remember whether the real updater module was already imported, swap the stub
@@ -258,7 +259,31 @@ def test_dry_run_prints_summary_without_downloading(fake_updater, tmp_path, caps
     assert [line.split(":", 1)[0] for line in lines] == ["repo", "current", "latest", "asset", "size", "target"]
     assert "DonkeySimMac.zip" in lines[3]
     assert "123,456,789 bytes (117.7 MiB)" in lines[4]
-    assert lines[5].endswith(os.path.join("25.11.01"))
+    assert lines[5].endswith(os.path.join("versions", "25.11.01"))
+
+
+def test_dry_run_uses_sanitized_version_target(fake_updater, tmp_path, monkeypatch, capsys):
+    root = str(tmp_path / "sim-root")
+    original_fetch = FakeUpdater.fetch_latest
+
+    def fetch_hostile_tag(self, force=False):
+        self.latest_info = SimpleNamespace(tag="release/2", asset_name="DonkeySimMac.zip", asset_size=10)
+        return original_fetch(self, force=force)
+
+    monkeypatch.setattr(FakeUpdater, "fetch_latest", fetch_hostile_tag)
+    sanitized = []
+
+    def sanitize_tag(tag):
+        sanitized.append(tag)
+        return "release_2"
+
+    monkeypatch.setattr(simulator_update, "sanitize_tag", sanitize_tag, raising=False)
+
+    rc = simulator_update.main(["update", "--dry-run", "--root", root])
+
+    assert rc == 0
+    assert sanitized == ["release/2"]
+    assert "target:  {}".format(os.path.join(root, "versions", "release_2")) in capsys.readouterr().out
 
 
 def test_dry_run_network_failure_exits_3(fake_updater, monkeypatch):
