@@ -66,6 +66,14 @@ def test_partial_pos_keeps_previous_values():
     assert (handler.x, handler.y, handler.z) == (9.0, 2.0, 3.0)
 
 
+def test_forward_velocity_uses_current_frame_velocity_and_orientation():
+    """The first telemetry frame must not inherit the previous frame's velocity."""
+    handler = DonkeyUnitySimHandler(_conf())
+    handler.on_telemetry({"vel_z": 10.0, "yaw": 0.0})
+    assert handler.vel_z == 10.0
+    assert handler.forward_vel == pytest.approx(10.0)
+
+
 @pytest.mark.parametrize("mode", ["RGBA", "L"])
 def test_pil_fallback_returns_three_channel_buffer(monkeypatch, mode):
     """Without cv2, non-RGB images must still yield (H, W, 3) uint8."""

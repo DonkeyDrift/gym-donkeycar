@@ -22,6 +22,7 @@ from typing import Any, Dict
 from .util import replace_float_notation
 
 logger = logging.getLogger(__name__)
+MAX_MESSAGE_SIZE = 8 * 1024 * 1024
 
 # 分段耗时累计(进程内诊断):recv/parse/telemetry 三段,驱动进程观测用。
 # key: recv_wait( select+sleep 等待)、recv_xfer(recv+字符串拼接)、
@@ -37,9 +38,11 @@ class SDClient:
     def __init__(self, host: str, port: int, poll_socket_sleep_time: float = 0.001):
         self.msg = None
         # 出站单槽是有损队列(只留最后一帧),但读写必须原子:主线程 send() 与
-        # 读线程"检查→sendall→清空"竞争时,恰好在检查后、清空前落下的发送
+        # 读线程"检查→发送→清空"竞争时,恰好在检查后、清空前落下的发送
         # 会被读线程的置 None 吞掉,丢一条控制指令。
         self._outgoing_lock = Lock()
+        self._write_lock = Lock()
+        self._write_buffer = bytearray()
         self.host = host
         self.port = port
         self.poll_socket_sleep_sec = poll_socket_sleep_time
@@ -79,8 +82,16 @@ class SDClient:
 
         # time.sleep(pause_on_create)
         self.do_process_msgs = True
+        try:
+            self.on_connect()
+        except Exception:
+            self.s.close()
+            raise
         self.th = Thread(target=self.proc_msg, args=(self.s,), daemon=True)
         self.th.start()
+
+    def on_connect(self) -> None:
+        pass
 
     def send(self, m: str) -> None:
         with self._outgoing_lock:
@@ -94,7 +105,26 @@ class SDClient:
 
     def send_now(self, msg: str) -> None:
         logger.debug("send_now:" + msg)
-        self.s.sendall(msg.encode("utf-8"))
+        self._write_bytes(msg.encode("utf-8"), self.s)
+
+    def _write_bytes(self, data: bytes, sock: socket.socket) -> None:
+        with self._write_lock:
+            self._write_buffer.extend(data)
+            self._flush_writes(sock)
+
+    def _flush_writes(self, sock: socket.socket) -> None:
+        while self._write_buffer:
+            try:
+                sent = sock.send(self._write_buffer)
+            except (BlockingIOError, InterruptedError):
+                return
+            if sent == 0:
+                raise ConnectionError("simulator socket closed during send")
+            del self._write_buffer[:sent]
+
+    def _flush_pending_writes(self, sock: socket.socket) -> None:
+        with self._write_lock:
+            self._flush_writes(sock)
 
     def on_msg_recv(self, j: Dict[str, Any]) -> None:
         logger.debug("got:" + j["msg_type"])
@@ -187,43 +217,81 @@ class SDClient:
                     t2 = time.perf_counter()
                     _t("recv_xfer", t2 - t1)
 
-                    n0 = localbuffer.find("{")
-                    n1 = localbuffer.rfind("}\n")
-                    if n1 >= 0 and 0 <= n0 < n1:  # there is at least one message :
-                        msgs = localbuffer[n0 : n1 + 1].split("\n")
-                        localbuffer = localbuffer[n1:]
+                    while self.do_process_msgs:
+                        n0 = localbuffer.find("{")
+                        if n0 < 0:
+                            if localbuffer.strip():
+                                logger.error("discarding non-JSON input: %r", localbuffer[:200])
+                            localbuffer = ""
+                            break
+                        if n0:
+                            prefix = localbuffer[:n0]
+                            if prefix.strip():
+                                logger.error("discarding non-JSON input: %r", prefix[:200])
+                            localbuffer = localbuffer[n0:]
 
-                        for m in msgs:
-                            if not self.do_process_msgs:
-                                break
-                            if len(m) <= 2:
-                                continue
-                            # Replace comma with dots for floats
-                            # useful when using unity in a language different from English
-                            m = replace_float_notation(m)
-                            try:
-                                j = json.loads(m)
-                            except Exception as e:
-                                logger.error("Exception:" + str(e))
-                                logger.error("json: " + m)
-                                continue
+                        depth = 0
+                        in_string = False
+                        escaped = False
+                        end = None
+                        for index, char in enumerate(localbuffer):
+                            if in_string:
+                                if escaped:
+                                    escaped = False
+                                elif char == "\\":
+                                    escaped = True
+                                elif char == '"':
+                                    in_string = False
+                            elif char == '"':
+                                in_string = True
+                            elif char == "{":
+                                depth += 1
+                            elif char == "}":
+                                depth -= 1
+                                if depth == 0:
+                                    end = index + 1
+                                    break
 
-                            if "msg_type" not in j:
-                                logger.error("Warning expected msg_type field")
-                                logger.error("json: " + m)
-                                continue
-                            else:
-                                t3 = time.perf_counter()
-                                self.on_msg_recv(j)
-                                _t("telemetry", time.perf_counter() - t3)
-                                TIMING["n"] += 1
-                        _t("parse", time.perf_counter() - t2)
+                        if end is None:
+                            if len(localbuffer) > MAX_MESSAGE_SIZE:
+                                raise ValueError("simulator message exceeds %d bytes" % MAX_MESSAGE_SIZE)
+                            break
+
+                        m = localbuffer[:end]
+                        localbuffer = localbuffer[end:]
+                        if len(m) > MAX_MESSAGE_SIZE:
+                            raise ValueError("simulator message exceeds %d bytes" % MAX_MESSAGE_SIZE)
+                        if len(m) <= 2:
+                            continue
+
+                        # Replace comma with dots for floats
+                        # useful when using unity in a language different from English
+                        m = replace_float_notation(m)
+                        try:
+                            j = json.loads(m)
+                        except Exception as e:
+                            logger.error("Exception:" + str(e))
+                            logger.error("json: " + m)
+                            continue
+
+                        if not isinstance(j, dict) or not isinstance(j.get("msg_type"), str):
+                            logger.error("Warning expected string msg_type field")
+                            logger.error("json: " + m)
+                            continue
+
+                        t3 = time.perf_counter()
+                        self.on_msg_recv(j)
+                        _t("telemetry", time.perf_counter() - t3)
+                        TIMING["n"] += 1
+                    _t("parse", time.perf_counter() - t2)
 
                 for s in writable:
                     outgoing = self._take_outgoing()
                     if outgoing is not None:
                         logger.debug("sending " + outgoing)
-                        s.sendall(outgoing.encode("utf-8"))
+                        self._write_bytes(outgoing.encode("utf-8"), s)
+                    else:
+                        self._flush_pending_writes(s)
 
                 if len(exceptional) > 0:
                     raise ConnectionError("simulator socket exception")

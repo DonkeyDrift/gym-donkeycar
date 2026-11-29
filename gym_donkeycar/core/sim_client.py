@@ -25,11 +25,11 @@ class SimClient(SDClient):
         # hold onto the handler
         self.msg_handler = msg_handler
 
-        # connect to sim
+        # connect to sim; SDClient invokes on_connect before starting its reader.
         super().__init__(*address)
 
-        # we connect right away
-        msg_handler.on_connect(self)
+    def on_connect(self) -> None:
+        self.msg_handler.on_connect(self)
 
     def send_now(self, msg: Dict[str, Any]) -> None:  # pytype: disable=signature-mismatch
         # takes a dict input msg, converts to json string
