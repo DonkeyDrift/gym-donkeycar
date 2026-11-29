@@ -62,19 +62,28 @@ def make_release(**overrides):
 
 def github_release_payload(
     tag="v25.10.06",
-    asset_name="DonkeySimMac.zip",
+    asset_name=None,
     digest=None,
     size=None,
     url="https://downloads.invalid/DonkeySimMac.zip",
 ):
-    asset = {
-        "name": asset_name,
-        "browser_download_url": url,
-        "digest": digest if digest is not None else "sha256:" + DIGEST_HEX,
-    }
-    if size is not None:
-        asset["size"] = size
-    return {"tag_name": tag, "published_at": "2025-10-06T00:00:00Z", "assets": [asset]}
+    # Real releases carry all platform assets. Keeping the default helper
+    # multi-platform prevents API/cache tests from silently depending on the
+    # host OS (the old Mac-only payload passed locally on macOS but failed all
+    # updater tests on the Linux CI runner). An explicit asset_name still
+    # produces a single-asset payload for missing/unsupported-platform tests.
+    names = [asset_name] if asset_name is not None else ["DonkeySimMac.zip", "DonkeySimWin.zip", "DonkeySimLinux.zip"]
+    assets = []
+    for name in names:
+        asset = {
+            "name": name,
+            "browser_download_url": url.replace("DonkeySimMac.zip", name),
+            "digest": digest if digest is not None else "sha256:" + DIGEST_HEX,
+        }
+        if size is not None:
+            asset["size"] = size
+        assets.append(asset)
+    return {"tag_name": tag, "published_at": "2025-10-06T00:00:00Z", "assets": assets}
 
 
 def mac_zip_bytes(entry="DonkeySimMac/donkey_sim.app/Contents/MacOS/donkey_sim", content=b"#!/bin/sh\nexit 0\n"):
@@ -256,6 +265,22 @@ def test_platform_asset_names():
     assert su.SimulatorUpdater(platform="win32")._asset_name() == "DonkeySimWin.zip"
     assert su.SimulatorUpdater(platform="linux")._asset_name() == "DonkeySimLinux.zip"
     assert su.SimulatorUpdater(platform="linux2")._asset_name() == "DonkeySimLinux.zip"
+
+
+@pytest.mark.parametrize(
+    ("platform", "asset_name"),
+    [
+        ("darwin", "DonkeySimMac.zip"),
+        ("win32", "DonkeySimWin.zip"),
+        ("linux", "DonkeySimLinux.zip"),
+        ("linux2", "DonkeySimLinux.zip"),
+    ],
+)
+def test_release_payload_selects_the_platform_asset(platform, asset_name):
+    payload = github_release_payload()
+    release = su.SimulatorUpdater(platform=platform)._release_from_api(payload)
+    assert release.asset_name == asset_name
+    assert release.asset_url.endswith(asset_name)
 
 
 def test_unsupported_platform_raises(tmp_path):
