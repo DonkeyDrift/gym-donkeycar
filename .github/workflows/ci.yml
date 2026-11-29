@@ -40,6 +40,6 @@ jobs:
     - name: Lint with ruff
       run: |
         make lint
-    # - name: Test with pytest
-    #   run: |
-    #     make pytest
+    - name: Test with pytest
+      run: |
+        make test

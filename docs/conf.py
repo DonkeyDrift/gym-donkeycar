@@ -17,13 +17,12 @@ import os
 import sys
 
 # If extensions (or modules to document with autodoc) are in another
-# directory, add these directories to sys.path here. If the directory is
-# relative to the documentation root, use os.path.abspath to make it
-# absolute, like shown here.
-#
-import gym_donkeycar
+# directory, add these directories to sys.path here. The path is relative to
+# the documentation root.
+sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
 
-sys.path.insert(0, os.path.abspath("../"))
+import gym_donkeycar  # noqa: E402  # isort: skip
+
 # -- General configuration ---------------------------------------------
 
 # If your documentation needs a minimal Sphinx version, state it here.

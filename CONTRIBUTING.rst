@@ -64,11 +64,11 @@ Ready to contribute? Here's how to set up `gym_donkeycar` for local development.
 
     $ git clone git@github.com:your_name_here/gym-donkeycar.git
 
-3. Install your local copy into a virtualenv. Assuming you have virtualenvwrapper installed, this is how you set up your fork for local development::
+3. Install your local copy and the test tools into a virtualenv::
 
-    $ mkvirtualenv gym_donkeycar
-    $ cd gym_donkeycar/
-    $ python setup.py develop
+    $ python -m venv .venv
+    $ . .venv/bin/activate
+    $ python -m pip install -e ".[tests]"
 
 4. Create a branch for local development::
 
@@ -76,14 +76,14 @@ Ready to contribute? Here's how to set up `gym_donkeycar` for local development.
 
    Now you can make your changes locally.
 
-5. When you're done making changes, check that your changes pass flake8 and the
-   tests, including testing other Python versions with tox::
+5. When you're done making changes, check formatting, lint, and the tests::
 
-    $ flake8 gym_donkeycar tests
-    $ python setup.py test or py.test
-    $ tox
+    $ python -m black --check -l 127 gym_donkeycar tests docs/conf.py setup.py examples
+    $ python -m isort --check-only gym_donkeycar tests docs/conf.py setup.py examples
+    $ python -m ruff check gym_donkeycar tests docs/conf.py setup.py examples --select=E9,F63,F7,F82
+    $ python -m pytest tests/
 
-   To get flake8 and tox, just pip install them into your virtualenv.
+   The ``tests`` extra installs pytest and the formatting and lint tools.
 
 6. Commit your changes and push your branch to GitHub::
 
@@ -101,17 +101,21 @@ Before you submit a pull request, check that it meets these guidelines:
 1. The pull request should include tests.
 2. If the pull request adds functionality, the docs should be updated. Put
    your new functionality into a function with a docstring, and add the
-   feature to the list in README.rst.
-3. The pull request should work for Python 3.6, 3.7, and for PyPy. Check
-   https://travis-ci.org/leigh-johnson/gym_donkeycar/pull_requests
-   and make sure that the tests pass for all supported Python versions.
+   feature to the list in README.md.
+3. The pull request should work on the supported Python versions (currently
+   Python 3.8 and newer). Run the test suite locally on the versions you can
+   verify.
 
 Tips
 ----
 
 To run a subset of tests::
 
-$ py.test tests.test_gym_donkeycar
+    $ python -m pytest tests/test_gym_donkeycar.py
+
+To run one test module::
+
+    $ python -m pytest tests/core/test_client_decode.py
 
 
 Deploying
@@ -125,7 +129,7 @@ $ bumpversion patch # possible: major / minor / patch
 $ git push
 $ git push --tags
 
-Travis will then deploy to PyPI if tests pass.
+The maintainers can then publish to PyPI after review and verification.
 
 WARNING: Ensure tests have passed on `branch` before cutting a release with `bumpversion && git push --tags`. 
 

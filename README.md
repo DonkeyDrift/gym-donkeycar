@@ -23,7 +23,6 @@ A short and compact introduction for people who know gym/gymnasium environments,
 but want to understand this one. Simple example code:
 
 ```python
-import os
 import gymnasium as gym
 import gym_donkeycar
 import numpy as np
@@ -31,6 +30,7 @@ import numpy as np
 # SET UP ENVIRONMENT
 # You can also launch the simulator separately
 # in that case, you don't need to pass a `conf` object
+PATH_TO_APP = "/path/to/simulator"
 exe_path = f"{PATH_TO_APP}/donkey_sim.exe"
 port = 9091
 
@@ -59,19 +59,19 @@ import gym_donkeycar
 
 env = gym.make("donkey-warren-track-v0")
 
-obs, info = env.reset()
 try:
+    obs, info = env.reset()
     for _ in range(100):
         # drive straight with small speed
-        action = np.array([0.0, 0.5])  
+        action = np.array([0.0, 0.5])
         # execute the action
         obs, reward, terminated, truncated, info = env.step(action)
 except KeyboardInterrupt:
     # You can kill the program using ctrl+c
     pass
-
+finally:
     # Exit the scene
-env.close()
+    env.close()
 ```
 
 - see more examples: https://github.com/tawnkramer/gym-donkeycar/tree/master/examples

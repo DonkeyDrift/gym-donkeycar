@@ -80,7 +80,7 @@ clean-test: ## remove test and coverage artifacts
 	rm -fr .pytest_cache
 
 test: ## run tests quickly with the default Python
-	pytest -v tests/
+	python -m pytest -v tests/
 
 test-all: ## run tests on every Python version with tox
 	tox
