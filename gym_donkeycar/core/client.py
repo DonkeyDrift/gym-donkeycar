@@ -10,6 +10,7 @@ asynchronous manner.
 Author: Tawn Kramer
 """
 
+import codecs
 import json
 import logging
 import select
@@ -138,6 +139,9 @@ class SDClient:
         inputs = [sock]
         outputs = [sock]
         localbuffer = ""
+        # 增量解码:一个 UTF-8 多字节字符可能跨两次 recv()。逐块 decode 会抛
+        # UnicodeDecodeError 并被当成断连;增量解码器把不完整字节留到下一块。
+        utf8_decoder = codecs.getincrementaldecoder("utf-8")("replace")
 
         while self.do_process_msgs:
             # without this sleep, I was getting very consistent socket errors
@@ -177,7 +181,7 @@ class SDClient:
                     # we don't technically need to convert from bytes to string
                     # for json.loads, but we do need a string in order to do
                     # the split by \n newline char. This seperates each json msg.
-                    data = data.decode("utf-8")
+                    data = utf8_decoder.decode(data)
 
                     localbuffer += data
                     t2 = time.perf_counter()

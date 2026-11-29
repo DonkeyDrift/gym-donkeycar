@@ -38,7 +38,10 @@ def _decode_jpeg_to_rgb(jpg_bytes: bytes) -> np.ndarray:
         if img is not None:
             return cv2.cvtColor(img, cv2.COLOR_BGR2RGB)
     image = Image.open(BytesIO(jpg_bytes))
-    return np.asarray(image)
+    # 模拟器可以按 img_enc 送 RGB/RGBA/灰度帧;observation_space 固定为
+    # (H, W, 3) uint8,非 RGB 模式直接 np.asarray 会得到 4 通道或二维缓冲,
+    # 喂进(env)后训练侧 shape 断言全炸。统一转 RGB。
+    return np.asarray(image.convert("RGB"))
 
 
 logger = logging.getLogger(__name__)
@@ -759,10 +762,12 @@ class DonkeyUnitySimHandler(IMesgHandler):
             img_string_b = message["image_b"]
             self.image_array_b = _decode_jpeg_to_rgb(base64.b64decode(img_string_b))
 
-        if "pos_x" in message:
-            self.x = message["pos_x"]
-            self.y = message["pos_y"]
-            self.z = message["pos_z"]
+        # 遥测是外部输入:模拟器/转发层可能只带整组字段的一部分(或旧版协议
+        # 缺某个分量)。整组 unpack 会在接收线程里抛 KeyError,被 SDClient
+        # 当成连接断开,整局直接废掉。逐字段容错,缺失分量保留上一帧值。
+        for key, attr in (("pos_x", "x"), ("pos_y", "y"), ("pos_z", "z")):
+            if key in message:
+                setattr(self, attr, message[key])
 
         if "speed" in message:
             self.speed = message["speed"]
@@ -775,23 +780,19 @@ class DonkeyUnitySimHandler(IMesgHandler):
         # dot
         self.forward_vel = forward[0] * self.vel_x + forward[1] * self.vel_y + forward[2] * self.vel_z
 
-        if "gyro_x" in message:
-            self.gyro_x = message["gyro_x"]
-            self.gyro_y = message["gyro_y"]
-            self.gyro_z = message["gyro_z"]
-        if "accel_x" in message:
-            self.accel_x = message["accel_x"]
-            self.accel_y = message["accel_y"]
-            self.accel_z = message["accel_z"]
-        if "vel_x" in message:
-            self.vel_x = message["vel_x"]
-            self.vel_y = message["vel_y"]
-            self.vel_z = message["vel_z"]
+        for key, attr in (("gyro_x", "gyro_x"), ("gyro_y", "gyro_y"), ("gyro_z", "gyro_z")):
+            if key in message:
+                setattr(self, attr, message[key])
+        for key, attr in (("accel_x", "accel_x"), ("accel_y", "accel_y"), ("accel_z", "accel_z")):
+            if key in message:
+                setattr(self, attr, message[key])
+        for key, attr in (("vel_x", "vel_x"), ("vel_y", "vel_y"), ("vel_z", "vel_z")):
+            if key in message:
+                setattr(self, attr, message[key])
 
-        if "roll" in message:
-            self.roll = message["roll"]
-            self.pitch = message["pitch"]
-            self.yaw = message["yaw"]
+        for key, attr in (("roll", "roll"), ("pitch", "pitch"), ("yaw", "yaw")):
+            if key in message:
+                setattr(self, attr, message[key])
 
         # Cross track error not always present.
         # Will be missing if path is not setup in the given scene.
