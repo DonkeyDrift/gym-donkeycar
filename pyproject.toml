@@ -5,7 +5,7 @@ line-length = 127
 # The GitHub editor is 127 chars wide
 line-length = 127
 
-[tool.ruff.mccabe]
+[tool.ruff.lint.mccabe]
 max-complexity = 15
 
 [tool.pytype]
