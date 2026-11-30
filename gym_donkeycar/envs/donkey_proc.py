@@ -33,7 +33,7 @@ class DonkeyUnityProcess:
             return
 
         # 按端口区分日志文件名,多 sim 实例同目录并行时不再互相覆盖
-        port_args = ["--port", str(port), "--host", str(host), "-logFile", f"unitylog_{port}.txt"]
+        port_args = ["--port", str(port), "--host", str(host), "-logFile", f"unitylog_{port}.txt", "--rl"]
 
         if headless:
             # keep_graphics: -batchmode 但保留图形设备——离屏渲染,无窗口/无遮挡休眠,
@@ -82,17 +82,18 @@ class DonkeyUnityProcess:
 
         print("closing donkey sim subprocess")
 
-        try:
-            if proc.poll() is None:
-                try:
-                    proc.terminate()
-                except OSError:
-                    pass
-                try:
-                    proc.wait(timeout=timeout)
-                except subprocess.TimeoutExpired:
-                    proc.kill()
-                    proc.wait()
-        finally:
-            self.proc1 = None
-            self.pid = None
+        if proc.poll() is None:
+            try:
+                proc.terminate()
+            except OSError:
+                pass
+            try:
+                proc.wait(timeout=timeout)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait()
+
+        # Clear only after successful cleanup. If kill/wait raises, the child
+        # may still be alive, so retain its handle and pid for a retry.
+        self.proc1 = None
+        self.pid = None

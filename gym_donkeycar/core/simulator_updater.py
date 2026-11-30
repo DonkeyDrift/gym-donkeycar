@@ -27,20 +27,24 @@ atomically rewrites ``current.json``.
 
 import datetime
 import errno
+import filecmp
 import hashlib
 import json
 import logging
+import math
 import os
 import re
 import shutil
 import socket
 import stat
 import sys
+import threading
 import time
 import urllib.error
 import urllib.request
 import uuid
 import zipfile
+import zlib
 from dataclasses import dataclass
 from http.client import HTTPException
 from pathlib import Path
@@ -52,11 +56,16 @@ else:
     import fcntl
 
 logger = logging.getLogger(__name__)
+_download_lock_state = threading.local()
 
 DEFAULT_SIMULATOR_UPDATE_REPO = "DonkeyDrift/gym-donkeycar"
 
 _DEFAULT_CACHE_TTL_SECONDS = 24 * 60 * 60
 _CHUNK_SIZE = 64 * 1024
+_MAX_ZIP_ENTRIES = 50_000
+_MAX_ZIP_ENTRY_BYTES = 1024 * 1024 * 1024
+_MAX_ZIP_TOTAL_BYTES = 4 * 1024 * 1024 * 1024
+_MAX_ASSET_SIZE = (1 << 63) - 1
 _API_LATEST_URL = "https://api.github.com/repos/{repo}/releases/latest"
 _API_RELEASES_URL = "https://api.github.com/repos/{repo}/releases?per_page=30"
 _USER_AGENT = "gym-donkeycar-simulator-updater/1.0 (+https://github.com/DonkeyDrift/gym-donkeycar)"
@@ -131,6 +140,28 @@ class UpdateCheck:
 
 def _now_iso() -> str:
     return datetime.datetime.now(datetime.timezone.utc).isoformat()
+
+
+def _coerce_asset_size(value: Any) -> int:
+    """Return a finite, non-negative asset size that is safe on every supported platform."""
+    if isinstance(value, bool):
+        raise ValueError("asset_size must be an integer")
+    if isinstance(value, int):
+        size = value
+    elif isinstance(value, float):
+        if not math.isfinite(value) or not value.is_integer():
+            raise ValueError("asset_size must be a finite integer")
+        size = int(value)
+    elif isinstance(value, str):
+        text = value.strip()
+        if not text.isascii() or not text.isdigit():
+            raise ValueError("asset_size must be a non-negative integer")
+        size = int(text)
+    else:
+        raise ValueError("asset_size must be an integer")
+    if size < 0 or size > _MAX_ASSET_SIZE:
+        raise ValueError("asset_size must be between 0 and %d" % _MAX_ASSET_SIZE)
+    return size
 
 
 def _silent_unlink(path: Path) -> None:
@@ -217,7 +248,7 @@ def _load_json_file(path: Path) -> Dict[str, Any]:
     try:
         with open(str(path), "r", encoding="utf-8") as fh:
             data = json.load(fh)
-    except (OSError, ValueError) as exc:
+    except (OSError, ValueError, OverflowError, RecursionError) as exc:
         raise SimulatorUpdateError("cannot read %s: %s" % (path, exc)) from exc
     if not isinstance(data, dict):
         raise SimulatorUpdateError("invalid format in %s: expected a JSON object" % path)
@@ -251,7 +282,7 @@ def _release_from_dict(data: Dict[str, Any]) -> SimulatorRelease:
         tag=data["tag"],
         asset_name=data["asset_name"],
         asset_url=data["asset_url"],
-        asset_size=int(data["asset_size"]),
+        asset_size=_coerce_asset_size(data["asset_size"]),
         asset_sha256=data["asset_sha256"],
         published_at=data["published_at"],
     )
@@ -400,7 +431,7 @@ class SimulatorUpdater:
     :param platform: ``sys.platform`` value selecting the asset to install.
     :param timeout: network timeout in seconds for API calls and downloads.
     :param progress: optional callback ``progress(downloaded_bytes, total_bytes)`` called
-        while a download is streaming.
+        while a download is streaming, without holding the managed-update lock.
     :param cache_seconds: how long a GitHub release lookup stays valid; ``0`` disables cache reads.
     :param prerelease: when true, resolve updates from the newest pre-release instead of
         the latest stable release.
@@ -451,10 +482,16 @@ class SimulatorUpdater:
     def lock_path(self) -> Path:
         return self.root / "updates.lock"
 
+    @property
+    def _downloads_lock_path(self) -> Path:
+        return self.root / "downloads.lock"
+
     def _ensure_dirs(self) -> None:
         self.root.mkdir(parents=True, exist_ok=True)
-        self.versions_dir.mkdir(exist_ok=True)
-        self.downloads_dir.mkdir(exist_ok=True)
+        for path in (self.versions_dir, self.downloads_dir):
+            if path.is_symlink():
+                raise SimulatorUpdateError("managed directory is a symbolic link, refusing: %s" % path)
+            path.mkdir(exist_ok=True)
 
     def _installed_tag_for_target(self, target: Path) -> Optional[str]:
         metadata_path = target / _VERSION_METADATA_NAME
@@ -520,6 +557,70 @@ class SimulatorUpdater:
             raise SimulatorUpdateError("staged executable escapes the staging directory: %s" % raw_path) from exc
         return executable, relative
 
+    @staticmethod
+    def _directory_manifest(directory: Path) -> Dict[str, Tuple[Any, ...]]:
+        """Describe a tree without following links; root version metadata is updater-owned."""
+        manifest: Dict[str, Tuple[Any, ...]] = {}
+        pending = [directory]
+        while pending:
+            current = pending.pop()
+            for child in current.iterdir():
+                relative = child.relative_to(directory)
+                if len(relative.parts) == 1 and relative.name == _VERSION_METADATA_NAME:
+                    continue
+                info = child.lstat()
+                key = str(relative)
+                if stat.S_ISLNK(info.st_mode):
+                    manifest[key] = ("symlink", os.readlink(str(child)))
+                elif stat.S_ISDIR(info.st_mode):
+                    manifest[key] = ("directory", stat.S_IMODE(info.st_mode))
+                    pending.append(child)
+                elif stat.S_ISREG(info.st_mode):
+                    manifest[key] = ("file", stat.S_IMODE(info.st_mode), info.st_size)
+                else:
+                    manifest[key] = ("other", info.st_mode)
+        return manifest
+
+    def _verify_existing_target(self, target: Path, staging_dir: Path, staged: Dict[str, Any]) -> None:
+        """Refuse to reuse an installed directory unless it exactly matches verified staging."""
+        metadata_path = target / _VERSION_METADATA_NAME
+        if metadata_path.is_symlink() or not metadata_path.is_file():
+            raise SimulatorUpdateError("existing version directory is unverified: %s" % target)
+        try:
+            metadata = _load_json_file(metadata_path)
+        except SimulatorUpdateError as exc:
+            raise SimulatorUpdateError("existing version directory is unverified: %s" % target) from exc
+        try:
+            installed_size = _coerce_asset_size(metadata.get("asset_size", 0))
+        except (TypeError, ValueError, OverflowError):
+            installed_size = -1
+        installed_digest = metadata.get("asset_sha256")
+        staged_digest = staged.get("asset_sha256")
+        staged_size = _coerce_asset_size(staged.get("asset_size"))
+        if (
+            metadata.get("tag") != staged["tag"]
+            or metadata.get("asset_name") != staged["asset_name"]
+            or not isinstance(installed_digest, str)
+            or not isinstance(staged_digest, str)
+            or installed_digest.lower() != staged_digest.lower()
+            or installed_size != staged_size
+        ):
+            raise SimulatorUpdateError("existing version directory does not match staged release: %s" % target)
+        try:
+            installed_manifest = self._directory_manifest(target)
+            staged_manifest = self._directory_manifest(staging_dir)
+            if installed_manifest.keys() != staged_manifest.keys():
+                raise SimulatorUpdateError("existing version directory does not match staged release: %s" % target)
+            for relative, installed_entry in installed_manifest.items():
+                if installed_entry != staged_manifest[relative]:
+                    raise SimulatorUpdateError("existing version directory does not match staged release: %s" % target)
+                if installed_entry[0] == "file" and not filecmp.cmp(
+                    str(target / relative), str(staging_dir / relative), shallow=False
+                ):
+                    raise SimulatorUpdateError("existing version directory does not match staged release: %s" % target)
+        except OSError as exc:
+            raise SimulatorUpdateError("cannot verify existing version directory %s: %s" % (target, exc)) from exc
+
     def _cleanup_staging_dirs(self, safe_tag: str, keep: Path) -> None:
         prefix = ".staging-%s-" % safe_tag
         try:
@@ -583,12 +684,14 @@ class SimulatorUpdater:
             return None
         if data.get("channel", "stable") != self._channel_name():
             return None
+        if data.get("repo") != self.repo:
+            return None
         release_data = data.get("release")
         if not isinstance(release_data, dict):
             return None
         try:
             release = _release_from_dict(release_data)
-        except (KeyError, TypeError, ValueError):
+        except (KeyError, TypeError, ValueError, OverflowError):
             logger.warning("ignoring malformed release cache: %s", self.cache_path)
             return None
         if release.asset_name != self._asset_name():
@@ -613,8 +716,8 @@ class SimulatorUpdater:
         if not isinstance(asset_url, str) or not asset_url.strip():
             raise SimulatorUpdateError("asset %r has no download URL" % asset_name)
         try:
-            asset_size = int(selected.get("size") or 0)
-        except (TypeError, ValueError):
+            asset_size = _coerce_asset_size(selected.get("size") or 0)
+        except (TypeError, ValueError, OverflowError):
             asset_size = 0
         digest = selected.get("digest")
         published_at = data.get("published_at")
@@ -629,7 +732,13 @@ class SimulatorUpdater:
 
     def _write_cache(self, release: SimulatorRelease) -> None:
         _atomic_write_json(
-            self.cache_path, {"checked_at": _now_iso(), "channel": self._channel_name(), "release": _release_to_dict(release)}
+            self.cache_path,
+            {
+                "checked_at": _now_iso(),
+                "repo": self.repo,
+                "channel": self._channel_name(),
+                "release": _release_to_dict(release),
+            },
         )
 
     def _fetch_api_json(self, url: str) -> Any:
@@ -669,12 +778,12 @@ class SimulatorUpdater:
         attempt (no retries); HTTP 403 / 429 / abuse-detection responses raise
         :class:`SimulatorRateLimitError`.
         """
+        if not isinstance(self.repo, str) or "/" not in self.repo:
+            raise SimulatorUpdateError("invalid GitHub repository: %r" % (self.repo,))
         if not force:
             cached = self._read_cached_release()
             if cached is not None:
                 return cached
-        if not isinstance(self.repo, str) or "/" not in self.repo:
-            raise SimulatorUpdateError("invalid GitHub repository: %r" % (self.repo,))
         self._asset_name()  # fail fast on unsupported platforms, before any network call
         if self.prerelease:
             return self._fetch_latest_prerelease()
@@ -724,9 +833,9 @@ class SimulatorUpdater:
             logger.warning("recorded simulator executable does not exist: %s", executable)
             return None
         try:
-            asset_size = int(data.get("asset_size") or 0)
-        except (TypeError, ValueError):
-            asset_size = 0
+            asset_size = _coerce_asset_size(data.get("asset_size", 0))
+        except (TypeError, ValueError, OverflowError) as exc:
+            raise SimulatorUpdateError("current.json has invalid 'asset_size': %s" % self.current_path) from exc
         return InstalledSimulator(
             tag=data["tag"],
             executable=str(executable),
@@ -763,6 +872,10 @@ class SimulatorUpdater:
         clean instead of resuming from corrupt data.
         """
         digest_hex = _parse_sha256_digest(release.asset_sha256, release.asset_name)
+        try:
+            expected_size = _coerce_asset_size(release.asset_size)
+        except (TypeError, ValueError, OverflowError) as exc:
+            raise SimulatorUpdateError("release %r has invalid 'asset_size': %s" % (release.tag, exc)) from exc
         downloads_dir.mkdir(parents=True, exist_ok=True)
         safe_tag = sanitize_tag(release.tag)
         zip_name = "%s-%s" % (safe_tag, release.asset_name)
@@ -770,12 +883,12 @@ class SimulatorUpdater:
         final_path = downloads_dir / zip_name
 
         if final_path.exists():
-            if self._verify_file(final_path, digest_hex, release.asset_size):
+            if self._verify_file(final_path, digest_hex, expected_size):
                 return final_path
             _silent_unlink(final_path)
 
         resume_from = part_path.stat().st_size if part_path.exists() else 0
-        if resume_from > 0 and release.asset_size > 0 and resume_from >= release.asset_size:
+        if resume_from > 0 and expected_size > 0 and resume_from >= expected_size:
             _silent_unlink(part_path)
             resume_from = 0
 
@@ -835,7 +948,7 @@ class SimulatorUpdater:
                         hasher.update(chunk)
                         downloaded += len(chunk)
                         if self.progress is not None:
-                            self.progress(downloaded, release.asset_size)
+                            self.progress(downloaded, expected_size)
                 except (OSError, HTTPException, socket.timeout, TimeoutError, urllib.error.URLError) as exc:
                     raise SimulatorDownloadError(
                         "download interrupted for %r: %s (partial kept at %s)" % (release.asset_name, exc, part_path)
@@ -848,11 +961,11 @@ class SimulatorUpdater:
         except OSError as exc:
             raise SimulatorDownloadError("cannot write partial download %s: %s" % (part_path, exc)) from exc
 
-        if release.asset_size > 0 and downloaded != release.asset_size:
+        if expected_size > 0 and downloaded != expected_size:
             _silent_unlink(part_path)
             raise SimulatorDownloadError(
                 "size mismatch for %r: got %d bytes, expected %d (corrupt partial discarded)"
-                % (release.asset_name, downloaded, release.asset_size)
+                % (release.asset_name, downloaded, expected_size)
             )
         if hasher.hexdigest().lower() != digest_hex.lower():
             _silent_unlink(part_path)
@@ -862,7 +975,7 @@ class SimulatorUpdater:
         os.replace(str(part_path), str(final_path))
         return final_path
 
-    def _check_zip_entry(self, info: zipfile.ZipInfo) -> None:
+    def _check_zip_entry(self, info: zipfile.ZipInfo) -> Tuple[Tuple[str, ...], bool]:
         name = info.filename
         normalized = name.replace("\\", "/")
         if not normalized:
@@ -871,29 +984,87 @@ class SimulatorUpdater:
             raise SimulatorUpdateError("archive entry has an absolute path, refusing: %r" % name)
         if any(part == ".." for part in normalized.split("/")):
             raise SimulatorUpdateError("archive entry escapes the staging directory, refusing: %r" % name)
-        if stat.S_IFMT(info.external_attr >> 16) == stat.S_IFLNK:
+        parts = tuple(part for part in normalized.split("/") if part not in ("", "."))
+        if not parts:
+            raise SimulatorUpdateError("archive contains an entry with no usable path, refusing: %r" % name)
+        if len(parts) == 1 and parts[0].lower() == _VERSION_METADATA_NAME:
+            raise SimulatorUpdateError("archive contains reserved version metadata, refusing: %r" % name)
+        mode = stat.S_IFMT(info.external_attr >> 16)
+        if mode == stat.S_IFLNK:
             raise SimulatorUpdateError("archive entry is a symbolic link, refusing: %r" % name)
+        is_directory = normalized.endswith("/") or mode == stat.S_IFDIR
+        return parts, is_directory
 
     def _extract(self, zip_path: Path, staging_dir: Path) -> None:
         try:
             archive = zipfile.ZipFile(str(zip_path))
-        except (zipfile.BadZipFile, OSError) as exc:
+        except (zipfile.BadZipFile, OSError, UnicodeError) as exc:
             raise SimulatorUpdateError("downloaded archive is not a valid zip file: %s" % exc) from exc
         with archive:
-            for info in archive.infolist():
-                self._check_zip_entry(info)
-                target = staging_dir / info.filename
-                if info.filename.endswith("/") or stat.S_IFMT(info.external_attr >> 16) == stat.S_IFDIR:
+            entries = archive.infolist()
+            if len(entries) > _MAX_ZIP_ENTRIES:
+                raise SimulatorUpdateError("archive exceeds the entry-count limit: %d" % len(entries))
+            declared_total = 0
+            normalized_entries = []
+            explicit_targets = set()
+            file_targets = set()
+            directory_targets = set()
+            for info in entries:
+                parts, is_directory = self._check_zip_entry(info)
+                folded_parts = tuple(part.casefold() for part in parts)
+                if folded_parts in explicit_targets or (is_directory and folded_parts in directory_targets):
+                    raise SimulatorUpdateError("archive contains a duplicate or case-colliding path: %r" % info.filename)
+                for length in range(1, len(folded_parts)):
+                    prefix = folded_parts[:length]
+                    if prefix in file_targets:
+                        raise SimulatorUpdateError("archive entry %r conflicts with an existing file target" % info.filename)
+                    directory_targets.add(prefix)
+                if is_directory:
+                    if folded_parts in file_targets:
+                        raise SimulatorUpdateError("archive entry %r conflicts with an existing file target" % info.filename)
+                    directory_targets.add(folded_parts)
+                else:
+                    if folded_parts in directory_targets:
+                        raise SimulatorUpdateError(
+                            "archive entry %r conflicts with an existing directory target" % info.filename
+                        )
+                    file_targets.add(folded_parts)
+                explicit_targets.add(folded_parts)
+                normalized_entries.append((info, parts, is_directory))
+                if info.file_size > _MAX_ZIP_ENTRY_BYTES:
+                    raise SimulatorUpdateError(
+                        "archive entry %r exceeds the per-entry size limit: %d" % (info.filename, info.file_size)
+                    )
+                declared_total += info.file_size
+                if declared_total > _MAX_ZIP_TOTAL_BYTES:
+                    raise SimulatorUpdateError("archive exceeds the cumulative size limit: %d" % declared_total)
+            extracted_total = 0
+            for info, parts, is_directory in normalized_entries:
+                target = staging_dir.joinpath(*parts)
+                if is_directory:
                     target.mkdir(parents=True, exist_ok=True)
                     continue
                 target.parent.mkdir(parents=True, exist_ok=True)
+                extracted_entry = 0
                 try:
                     with archive.open(info) as src, open(str(target), "wb") as dst:
-                        shutil.copyfileobj(src, dst)
+                        while True:
+                            chunk = src.read(_CHUNK_SIZE)
+                            if not chunk:
+                                break
+                            extracted_entry += len(chunk)
+                            extracted_total += len(chunk)
+                            if extracted_entry > _MAX_ZIP_ENTRY_BYTES or extracted_total > _MAX_ZIP_TOTAL_BYTES:
+                                raise SimulatorUpdateError("archive exceeds the extraction size budget")
+                            if extracted_entry > info.file_size:
+                                raise SimulatorUpdateError(
+                                    "archive entry %r exceeds its declared uncompressed size" % info.filename
+                                )
+                            dst.write(chunk)
                     permissions = (info.external_attr >> 16) & 0o777
                     if permissions:
                         os.chmod(str(target), permissions)
-                except (RuntimeError, OSError, zipfile.BadZipFile) as exc:
+                except (RuntimeError, OSError, UnicodeError, zipfile.BadZipFile, zlib.error) as exc:
                     raise SimulatorUpdateError("failed to extract %r: %s" % (info.filename, exc)) from exc
 
     def _find_executable(self, directory: Path) -> Path:
@@ -947,14 +1118,32 @@ class SimulatorUpdater:
         if not isinstance(release, SimulatorRelease):
             raise SimulatorUpdateError("stage_update() expects a SimulatorRelease, got %r" % (release,))
         self._ensure_dirs()
+        safe_tag = sanitize_tag(release.tag)
         with _FileLock(self.lock_path):
-            return self._stage_locked(release)
+            self._check_tag_collision(release.tag, safe_tag, self.versions_dir / safe_tag)
+        # Downloading invokes user progress callbacks. Keep it outside updates.lock so a
+        # callback may safely call clean(), while downloads.lock still serializes writers.
+        download_lock_path = self._downloads_lock_path.resolve()
+        held_locks = getattr(_download_lock_state, "paths", None)
+        if held_locks is None:
+            held_locks = set()
+            _download_lock_state.paths = held_locks
+        if download_lock_path in held_locks:
+            raise SimulatorUpdateError("recursive stage_update() while downloads.lock is held is not allowed")
+        held_locks.add(download_lock_path)
+        try:
+            with _FileLock(self._downloads_lock_path):
+                zip_path = self._download(release, self.downloads_dir)
+        finally:
+            held_locks.remove(download_lock_path)
+        with _FileLock(self.lock_path):
+            return self._stage_locked(release, zip_path)
 
-    def _stage_locked(self, release: SimulatorRelease) -> Dict[str, Any]:
+    def _stage_locked(self, release: SimulatorRelease, zip_path: Path) -> Dict[str, Any]:
         safe_tag = sanitize_tag(release.tag)
         self._check_tag_collision(release.tag, safe_tag, self.versions_dir / safe_tag)
         staging_dir = self.root / (".staging-%s-%s" % (safe_tag, uuid.uuid4().hex))
-        zip_path = self._download(release, self.downloads_dir)
+        staged_successfully = False
         try:
             staging_dir.mkdir(parents=True)
             self._extract(zip_path, staging_dir)
@@ -977,13 +1166,15 @@ class SimulatorUpdater:
             resolved_staging_dir = staging_dir.resolve()
             _atomic_write_json(self.staged_path, staged)
             self._cleanup_staging_dirs(safe_tag, resolved_staging_dir)
+            staged_successfully = True
             return dict(staged)
         except SimulatorUpdateError:
-            shutil.rmtree(str(staging_dir), ignore_errors=True)
             raise
         except OSError as exc:
-            shutil.rmtree(str(staging_dir), ignore_errors=True)
             raise SimulatorUpdateError("failed to stage release %r: %s" % (release.tag, exc)) from exc
+        finally:
+            if not staged_successfully:
+                shutil.rmtree(str(staging_dir), ignore_errors=True)
 
     def _load_staged(self) -> Dict[str, Any]:
         if not self.staged_path.exists():
@@ -995,15 +1186,13 @@ class SimulatorUpdater:
         data.setdefault("asset_name", "")
         data.setdefault("asset_sha256", "")
         try:
-            data["asset_size"] = int(data.get("asset_size") or 0)
-        except (TypeError, ValueError):
-            data["asset_size"] = 0
+            data["asset_size"] = _coerce_asset_size(data.get("asset_size", 0))
+        except (TypeError, ValueError, OverflowError) as exc:
+            raise SimulatorUpdateError("staged.json has invalid 'asset_size': %s" % self.staged_path) from exc
         return data
 
     def _write_version_metadata(self, target: Path, staged: Dict[str, Any], installed_at: str) -> None:
         metadata_path = target / _VERSION_METADATA_NAME
-        if metadata_path.exists():
-            return
         _atomic_write_json(
             metadata_path,
             {
@@ -1015,17 +1204,38 @@ class SimulatorUpdater:
             },
         )
 
-    def apply_staged_update(self, pid: Optional[int] = None, timeout: Optional[float] = None) -> InstalledSimulator:
+    def apply_staged_update(
+        self,
+        pid: Optional[int] = None,
+        timeout: Optional[float] = None,
+        expected_staged: Optional[Dict[str, Any]] = None,
+    ) -> InstalledSimulator:
         """Make the staged update the current version and return its record.
 
         If ``pid`` is given, the process is waited for (up to ``timeout`` seconds) before
         the staged directory is moved into place; when no pid is given the caller
-        guarantees that no simulator process is still using the old version.  If the target
-        version directory already exists it is reused and the staging directory is removed.
+        guarantees that no simulator process is still using the old version.  An existing
+        same-tag directory is reused only when its metadata and complete contents match the
+        verified staging directory; otherwise the apply is refused without discarding staging.
+        When ``expected_staged`` is supplied, the current staged record must still match it
+        exactly so a concurrent staging operation cannot substitute a different release.
         """
         self._ensure_dirs()
         with _FileLock(self.lock_path):
             staged = self._load_staged()
+            if expected_staged is not None:
+                expected_keys = (
+                    "tag",
+                    "safe_tag",
+                    "staging_dir",
+                    "executable",
+                    "asset_name",
+                    "asset_sha256",
+                    "asset_size",
+                    "staged_at",
+                )
+                if any(staged.get(key) != expected_staged.get(key) for key in expected_keys):
+                    raise SimulatorUpdateError("staged update changed before apply; refusing to install a different release")
             tag = staged["tag"]
             safe_tag = sanitize_tag(tag)
             if staged.get("safe_tag") not in (None, safe_tag):
@@ -1040,6 +1250,7 @@ class SimulatorUpdater:
             moved = False
             try:
                 if target.is_dir():
+                    self._verify_existing_target(target, staging_dir, staged)
                     executable = self._find_executable(target)
                     self._write_version_metadata(target, staged, installed_at)
                 else:
@@ -1078,8 +1289,8 @@ class SimulatorUpdater:
         self, release: Optional[SimulatorRelease] = None, pid: Optional[int] = None, timeout: Optional[float] = None
     ) -> InstalledSimulator:
         """Stage the latest release (or ``release``) and apply it immediately."""
-        self.stage_update(release=release)
-        return self.apply_staged_update(pid=pid, timeout=timeout)
+        staged = self.stage_update(release=release)
+        return self.apply_staged_update(pid=pid, timeout=timeout, expected_staged=staged)
 
     def use_version(self, tag: str) -> InstalledSimulator:
         """Select an already installed version directory and return its record."""
@@ -1096,9 +1307,9 @@ class SimulatorUpdater:
             if metadata_path.exists():
                 metadata = _load_json_file(metadata_path)
             try:
-                asset_size = int(metadata.get("asset_size") or 0)
-            except (TypeError, ValueError):
-                asset_size = 0
+                asset_size = _coerce_asset_size(metadata.get("asset_size", 0))
+            except (TypeError, ValueError, OverflowError) as exc:
+                raise SimulatorUpdateError("version metadata has invalid 'asset_size': %s" % metadata_path) from exc
             record = InstalledSimulator(
                 tag=tag,
                 executable=str(executable),
@@ -1121,15 +1332,19 @@ class SimulatorUpdater:
         with _FileLock(self.lock_path):
             if isinstance(keep_versions, bool) or not isinstance(keep_versions, int) or keep_versions < 1:
                 raise SimulatorUpdateError("keep_versions must be a positive integer, got %r" % (keep_versions,))
-            current_tag = self._read_optional_tag(self.current_path)
+            current_tag, current_executable = self._read_optional_current()
             staged_tag, staged_dir = self._read_optional_staged()
             protected = set()
             if current_tag is not None:
                 protected.add(sanitize_tag(current_tag))
             if staged_tag is not None:
                 protected.add(sanitize_tag(staged_tag))
-            versions = [path for path in self.versions_dir.iterdir() if path.is_dir() and path.name == sanitize_tag(path.name)]
-            versions.sort(key=lambda path: path.stat().st_mtime, reverse=True)
+            root = self.root.resolve()
+            versions_root = self.versions_dir.resolve()
+            current_version = self._current_version_name(current_executable, versions_root)
+            if current_version is not None:
+                protected.add(current_version)
+            versions = self._cleanable_version_dirs(versions_root)
             protected_count = len([path for path in versions if path.name in protected])
             quota = max(keep_versions - protected_count, 0)
             removed = []
@@ -1140,17 +1355,89 @@ class SimulatorUpdater:
                     quota -= 1
                     continue
                 try:
+                    if path.is_symlink() or path.resolve().parent != versions_root:
+                        continue
                     shutil.rmtree(str(path))
                 except OSError as exc:
                     raise SimulatorUpdateError("cannot remove old simulator version %s: %s" % (path, exc)) from exc
                 removed.append(path.name)
-            for staging in self.root.glob(".staging-*"):
-                if staging.is_dir() and str(staging) != staged_dir:
-                    try:
-                        shutil.rmtree(str(staging))
-                    except OSError as exc:
-                        raise SimulatorUpdateError("cannot remove orphaned staging directory %s: %s" % (staging, exc)) from exc
+            self._remove_orphan_staging_dirs(staged_dir, root)
             return removed
+
+    def _cleanable_version_dirs(self, versions_root: Path) -> List[Path]:
+        versions = []
+        for path in self.versions_dir.iterdir():
+            if path.is_symlink() or not path.is_dir() or path.name != sanitize_tag(path.name):
+                continue
+            try:
+                if path.resolve().parent != versions_root:
+                    continue
+                path.stat()
+            except (OSError, RuntimeError) as exc:
+                raise SimulatorUpdateError("cannot inspect simulator version %s: %s" % (path, exc)) from exc
+            versions.append(path)
+        versions.sort(key=lambda path: path.stat().st_mtime, reverse=True)
+        return versions
+
+    def _remove_orphan_staging_dirs(self, staged_dir: Optional[str], root: Path) -> None:
+        staged_reference = self._resolved_staging_reference(staged_dir)
+        for staging in self.root.glob(".staging-*"):
+            if staging.is_symlink() or not staging.is_dir():
+                continue
+            try:
+                resolved = staging.resolve()
+            except (OSError, RuntimeError):
+                continue
+            if resolved.parent != root or not resolved.name.startswith(".staging-"):
+                continue
+            # A malformed pending pointer is too ambiguous to justify deleting anything;
+            # a valid alias still protects its resolved target.
+            if staged_dir is not None and (staged_reference is None or resolved == staged_reference):
+                continue
+            try:
+                shutil.rmtree(str(staging))
+            except OSError as exc:
+                raise SimulatorUpdateError("cannot remove orphaned staging directory %s: %s" % (staging, exc)) from exc
+
+    def _resolved_staging_reference(self, raw_path: Optional[str]) -> Optional[Path]:
+        if not isinstance(raw_path, str) or not raw_path.strip():
+            return None
+        path = Path(raw_path)
+        if not path.is_absolute() or path.is_symlink():
+            return None
+        try:
+            resolved = path.resolve()
+            root = self.root.resolve()
+        except (OSError, RuntimeError):
+            return None
+        if resolved.parent != root or not resolved.name.startswith(".staging-"):
+            return None
+        return resolved
+
+    @staticmethod
+    def _current_version_name(executable: Optional[str], versions_root: Path) -> Optional[str]:
+        if not isinstance(executable, str) or not executable.strip():
+            return None
+        try:
+            relative = Path(executable).resolve().relative_to(versions_root)
+        except (OSError, RuntimeError, ValueError):
+            return None
+        if not relative.parts:
+            return None
+        name = relative.parts[0]
+        return name if name == sanitize_tag(name) else None
+
+    def _read_optional_current(self) -> Tuple[Optional[str], Optional[str]]:
+        try:
+            data = _load_json_file(self.current_path)
+        except SimulatorUpdateError:
+            return None, None
+        tag = data.get("tag")
+        executable = data.get("executable")
+        return (
+            tag if isinstance(tag, str) and tag.strip() else None,
+            executable if isinstance(executable, str) and executable.strip() else None,
+        )
 
     def _read_optional_tag(self, path: Path) -> Optional[str]:
         try:

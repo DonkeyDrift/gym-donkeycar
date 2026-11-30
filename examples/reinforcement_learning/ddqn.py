@@ -16,8 +16,6 @@ from collections import deque
 import cv2
 import gymnasium as gym
 import numpy as np
-import tensorflow as tf
-from tensorflow.keras import backend as K
 from tensorflow.keras.layers import Activation, Conv2D, Dense, Flatten
 from tensorflow.keras.models import Sequential
 from tensorflow.keras.optimizers import Adam
@@ -28,6 +26,22 @@ EPISODES = 10000
 img_rows, img_cols = 80, 80
 # Convert image into Black and white
 img_channels = 4  # We stack 4 frames
+DEFAULT_CHECKPOINT = "rl_driver.weights.h5"
+
+
+def normalize_checkpoint_path(path):
+    """Return an expanded Keras 3 weights checkpoint path."""
+    normalized = os.path.expanduser(os.fspath(path))
+    if not normalized.endswith(".weights.h5"):
+        raise ValueError("checkpoint path must end in '.weights.h5' for Keras 3")
+    return normalized
+
+
+def checkpoint_arg(path):
+    try:
+        return normalize_checkpoint_path(path)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(str(exc)) from exc
 
 
 class DQNAgent:
@@ -87,7 +101,7 @@ class DQNAgent:
         # 15 categorical bins for Steering angles
         model.add(Dense(15, activation="linear"))
 
-        adam = Adam(lr=self.learning_rate)
+        adam = Adam(learning_rate=self.learning_rate)
         model.compile(loss="mse", optimizer=adam)
 
         return model
@@ -148,11 +162,11 @@ class DQNAgent:
         self.model.train_on_batch(state_t, targets)
 
     def load_model(self, name):
-        self.model.load_weights(name)
+        self.model.load_weights(normalize_checkpoint_path(name))
 
     # Save the model which is under training
     def save_model(self, name):
-        self.model.save_weights(name)
+        self.model.save_weights(normalize_checkpoint_path(name))
 
 
 # Utils Functions #
@@ -199,11 +213,7 @@ def run_ddqn(args):
     run a DDQN training session, or test it's result, with the donkey simulator
     """
 
-    # only needed if TF==1.13.1
-    config = tf.ConfigProto()
-    config.gpu_options.allow_growth = True
-    sess = tf.Session(config=config)
-    K.set_session(sess)
+    args.model = normalize_checkpoint_path(args.model)
 
     conf = {
         "exe_path": args.sim,
@@ -252,7 +262,7 @@ def run_ddqn(args):
             print("Episode: ", e)
 
             done = False
-            obs, info = env.reset()
+            obs, _info = env.reset()
 
             episode_len = 0
 
@@ -266,7 +276,7 @@ def run_ddqn(args):
                 # Get action for the current state and go one step in environment
                 steering = agent.get_action(s_t)
                 action = [steering, throttle]
-                next_obs, reward, terminated, truncated, info = env.step(action)
+                next_obs, reward, terminated, truncated, _info = env.step(action)
                 done = terminated or truncated
 
                 x_t1 = agent.process_image(next_obs)
@@ -327,7 +337,7 @@ def run_ddqn(args):
         env.unwrapped.close()
 
 
-if __name__ == "__main__":
+def build_parser():
     # Initialize the donkey environment
     # where env_name one of:
     env_list = [
@@ -350,7 +360,12 @@ if __name__ == "__main__":
         default="manual",
         help="path to unity simulator. maybe be left at manual if you would like to start the sim on your own.",
     )
-    parser.add_argument("--model", type=str, default="rl_driver.h5", help="path to model")
+    parser.add_argument(
+        "--model",
+        type=checkpoint_arg,
+        default=DEFAULT_CHECKPOINT,
+        help="Keras 3 weights checkpoint path (must end in .weights.h5)",
+    )
     parser.add_argument("--test", action="store_true", help="agent uses learned model to navigate env")
     parser.add_argument("--host", type=str, default="127.0.0.1", help="host to use for tcp")
     parser.add_argument("--port", type=int, default=9091, help="port to use for websockets")
@@ -358,7 +373,10 @@ if __name__ == "__main__":
     parser.add_argument(
         "--env_name", type=str, default="donkey-warehouse-v0", help="name of donkey sim environment", choices=env_list
     )
+    return parser
 
-    args = parser.parse_args()
+
+if __name__ == "__main__":
+    args = build_parser().parse_args()
 
     run_ddqn(args)

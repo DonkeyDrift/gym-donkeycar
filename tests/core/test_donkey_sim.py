@@ -32,13 +32,13 @@ from gym_donkeycar.envs.donkey_sim import (
 )
 
 
-def _telemetry_frame(w: int = 32, h: int = 24) -> bytes:
+def _telemetry_frame(w: int = 32, h: int = 24, image_key: str = "image") -> bytes:
     """One minimal sim-protocol telemetry line with a tiny PNG image."""
     buf = io.BytesIO()
     Image.fromarray(np.zeros((h, w, 3), dtype=np.uint8)).save(buf, format="PNG")
     payload = {
         "msg_type": "telemetry",
-        "image": base64.b64encode(buf.getvalue()).decode("ascii"),
+        image_key: base64.b64encode(buf.getvalue()).decode("ascii"),
     }
     return (json.dumps(payload) + "\n").encode()
 
@@ -384,6 +384,51 @@ def test_wait_until_loaded_default_timeout_keeps_legacy_fallback():
     assert stopped == []
 
 
+def test_sync_reset_rejects_missing_client_without_clearing_state():
+    handler = _handler_with_mock_client()
+    handler.sync_mode = True
+    handler.client = None
+    handler.x = 3.0
+    handler.frame_id = 5
+    handler.steps_since_reset = 2
+
+    with pytest.raises(ConnectionError, match="sync reset"):
+        handler.reset()
+
+    assert handler.x == 3.0
+    assert handler.frame_id == 5
+    assert handler.steps_since_reset == 2
+
+
+def test_sync_reset_rejects_client_that_is_not_processing_messages():
+    handler = _handler_with_mock_client()
+    handler.sync_mode = True
+    handler.client.do_process_msgs = False
+
+    with pytest.raises(ConnectionError, match="sync reset"):
+        handler.reset()
+
+
+def test_sync_reset_accepts_acknowledgement_delivered_during_send():
+    handler = _handler_with_mock_client()
+    handler.sync_mode = True
+    handler.frame_id = 5
+
+    def acknowledge_during_send(message):
+        assert message["msg_type"] == "reset_car"
+        handler.on_telemetry({"frame_id": 6, "cte": 0.25})
+
+    handler.client.queue_message = acknowledge_during_send
+    with patch("gym_donkeycar.envs.donkey_sim.time.monotonic", side_effect=[0.0, 11.0]), patch(
+        "gym_donkeycar.envs.donkey_sim.time.sleep"
+    ):
+        handler.reset(seed=1)
+
+    assert handler.frame_id == 6
+    assert handler.cte == 0.25
+    assert handler.steps_since_reset == 1
+
+
 def test_sync_reset_timeout_raises_instead_of_returning_stale_observation():
     """A connected but silent synchronous simulator must fail reset rather
     than letting observe() fabricate a successful zero-buffer observation."""
@@ -395,7 +440,7 @@ def test_sync_reset_timeout_raises_instead_of_returning_stale_observation():
         queue_message=lambda message: None,
         do_process_msgs=True,
     )
-    with patch("gym_donkeycar.envs.donkey_sim.time.monotonic", side_effect=[0.0, 11.0]), patch(
+    with patch("gym_donkeycar.envs.donkey_sim.time.monotonic", side_effect=[0.0, 0.0, 11.0]), patch(
         "gym_donkeycar.envs.donkey_sim.time.sleep"
     ):
         with pytest.raises(TimeoutError, match="sync reset"):
@@ -425,11 +470,11 @@ def test_process_lidar_packet_clamps_out_of_range_angles():
 
 
 def test_process_lidar_packet_survives_degenerate_lidar_config():
-    """A degenerate lidar config (zero increment / zero delta / zero sweeps)
-    must degrade to a sane array instead of ZeroDivisionError-ing the reader
-    thread on the first packet."""
+    """The packet decoder remains defensive if state is corrupted outside config."""
     handler = _handler_with_mock_client()
-    handler.send_lidar_config(deg_per_sweep_inc=0.0, deg_ang_delta=0.0, num_sweeps_levels=0)
+    handler.lidar_deg_per_sweep_inc = 0.0
+    handler.lidar_deg_ang_delta = 0.0
+    handler.lidar_num_sweep_levels = 0
     points = handler.process_lidar_packet([{"rx": 359.9, "ry": 3.0, "d": 0.7}])
     assert points.size >= 1
     assert 0.7 in points
@@ -495,3 +540,203 @@ def test_camera_overrides_keep_observation_space_and_frames_in_sync(cam_config, 
     handler.on_telemetry(frame)
     observation_space = spaces.Box(0, 255, shape=handler.get_sensor_size(), dtype=np.uint8)
     assert observation_space.contains(handler.image_array)
+
+
+@pytest.mark.parametrize("image_key", ["imageb", "image_b"])
+def test_camera_b_uses_independent_resolution_and_supported_telemetry_keys(image_key):
+    conf = _conf(9091)
+    conf["cam_resolution"] = (4, 6, 3)
+    conf["cam_config_b"] = {"img_w": 3, "img_h": 5}
+    handler = DonkeyUnitySimHandler(conf)
+    sent = []
+    handler.client = SimpleNamespace(
+        is_connected=lambda: True,
+        send_now=sent.append,
+        queue_message=lambda message: None,
+    )
+
+    with patch("gym_donkeycar.envs.donkey_sim.time.sleep"):
+        handler.send_config(conf)
+
+    assert handler.camera_img_size == (4, 6, 3)
+    assert handler.camera_img_size_b == (5, 3, 3)
+    assert handler.image_array_b.shape == (5, 3, 3)
+    camera_b_message = next(message for message in sent if message["msg_type"] == "cam_config_b")
+    assert int(camera_b_message["img_w"]) == 3
+    assert int(camera_b_message["img_h"]) == 5
+
+    handler.on_telemetry(json.loads(_telemetry_frame(w=3, h=5, image_key=image_key).decode()))
+    _, _, _, info = handler.observe()
+    assert info["image_b"].shape == (5, 3, 3)
+    assert info["image_b"] is handler.image_array_b
+
+
+def test_camera_b_unspecified_axes_fall_back_to_camera_a():
+    conf = _conf(9091)
+    conf["cam_resolution"] = (4, 6, 3)
+    conf["cam_config"] = {"img_w": 8, "img_h": 7}
+    conf["cam_config_b"] = {"img_w": 3}
+    handler = DonkeyUnitySimHandler(conf)
+    sent = []
+    handler.client = SimpleNamespace(send_now=sent.append)
+
+    with patch("gym_donkeycar.envs.donkey_sim.time.sleep"):
+        handler.send_config(conf)
+
+    assert handler.camera_img_size_b == (7, 3, 3)
+    camera_b_message = next(message for message in sent if message["msg_type"] == "cam_config_b")
+    assert int(camera_b_message["img_w"]) == 3
+    assert int(camera_b_message["img_h"]) == 7
+
+
+def test_camera_b_frame_is_validated_against_its_own_resolution():
+    conf = _conf(9091)
+    conf["cam_resolution"] = (4, 6, 3)
+    conf["cam_config_b"] = {"img_w": 3, "img_h": 5}
+    handler = DonkeyUnitySimHandler(conf)
+    handler.client = SimpleNamespace(send_now=lambda message: None)
+
+    with patch("gym_donkeycar.envs.donkey_sim.time.sleep"):
+        handler.send_config(conf)
+    handler.on_telemetry(json.loads(_telemetry_frame(w=3, h=5, image_key="imageb").decode()))
+    good_buffer = handler.image_array_b
+
+    handler.on_telemetry({"imageb": json.loads(_telemetry_frame(w=6, h=4).decode())["image"], "cte": 9.0})
+
+    assert handler.image_array_b is good_buffer
+    assert handler.cte == 0.0
+
+
+def test_no_progress_sparse_stationary_observations_terminate():
+    handler = _handler_with_mock_client()
+    handler.no_progress_timeout = 10.0
+    handler.no_progress_dist = 1.0
+
+    with patch("gym_donkeycar.envs.donkey_sim.time.monotonic", side_effect=[0.0, 30.0]), patch(
+        "gym_donkeycar.envs.donkey_sim.time.time", side_effect=AssertionError("wall clock must not be used")
+    ):
+        assert handler._check_no_progress() is False
+        assert handler._check_no_progress() is True
+
+    assert handler.over is True
+
+
+def test_no_progress_backward_clock_input_resets_window():
+    handler = _handler_with_mock_client()
+    handler.no_progress_timeout = 10.0
+    handler.no_progress_dist = 1.0
+
+    with patch("gym_donkeycar.envs.donkey_sim.time.monotonic", side_effect=[0.0, -10.0, -1.0, 0.0]):
+        assert handler._check_no_progress() is False
+        assert handler._check_no_progress() is False
+        assert handler._check_no_progress() is False
+        assert handler._check_no_progress() is True
+
+
+def test_no_progress_long_moving_gap_starts_a_fresh_window():
+    handler = _handler_with_mock_client()
+    handler.no_progress_timeout = 10.0
+    handler.no_progress_dist = 1.0
+
+    with patch("gym_donkeycar.envs.donkey_sim.time.monotonic", side_effect=[0.0, 20.0, 25.0, 30.0]):
+        assert handler._check_no_progress() is False
+        handler.x = 5.0
+        assert handler._check_no_progress() is False
+        assert handler._check_no_progress() is False
+        assert handler._check_no_progress() is True
+
+
+def test_spawn_offset_rng_persists_after_seeded_reset():
+    handlers = [_handler_with_mock_client(), _handler_with_mock_client()]
+    message_sets = []
+    for handler in handlers:
+        handler.spawn_cfg = {"lateral_offset": 1.5}
+        messages = []
+        handler.client.queue_message = messages.append
+        for seed in (1, None, None):
+            handler.send_reset_car(seed=seed)
+        message_sets.append(messages)
+
+    first_messages, second_messages = message_sets
+    assert first_messages == second_messages
+    offsets = [message["lateral_offset"] for message in first_messages]
+    assert len(set(offsets)) > 1
+    assert any(offset < 0 for offset in offsets)
+    assert any(offset > 0 for offset in offsets)
+    assert all(-1.5 <= offset <= 1.5 for offset in offsets)
+    assert "seed" in first_messages[0]
+    assert all("seed" not in message for message in first_messages[1:])
+
+
+@pytest.mark.parametrize(
+    "kwargs",
+    [
+        {"deg_per_sweep_inc": 0.0},
+        {"deg_per_sweep_inc": -1.0},
+        {"deg_per_sweep_inc": float("nan")},
+        {"deg_per_sweep_inc": float("inf")},
+        {"deg_per_sweep_inc": True},
+        {"deg_per_sweep_inc": "2"},
+        {"max_range": 0.0},
+        {"max_range": -1.0},
+        {"max_range": float("nan")},
+        {"max_range": float("inf")},
+        {"max_range": False},
+        {"max_range": "50"},
+        {"num_sweeps_levels": 0},
+        {"num_sweeps_levels": -1},
+        {"num_sweeps_levels": 1.5},
+        {"num_sweeps_levels": True},
+        {"num_sweeps_levels": False},
+        {"num_sweeps_levels": "1"},
+    ],
+)
+def test_lidar_rejects_invalid_geometry_before_send(kwargs):
+    handler = _handler_with_mock_client()
+    sent = []
+    handler.client.send_now = sent.append
+
+    with patch("gym_donkeycar.envs.donkey_sim.time.sleep"), pytest.raises(ValueError, match="lidar|sweep|range"):
+        handler.send_lidar_config(**kwargs)
+
+    assert sent == []
+
+
+def test_nested_legacy_lidar_key_is_rejected_before_send():
+    conf = _conf(9091)
+    conf["lidar_config"] = {"degPerSweepInc": 2.0}
+    handler = DonkeyUnitySimHandler(conf)
+    sent = []
+    handler.client = SimpleNamespace(send_now=sent.append)
+
+    with patch("gym_donkeycar.envs.donkey_sim.time.sleep"), pytest.raises(ValueError, match="renamed"):
+        handler.send_config(conf)
+
+    assert sent == []
+
+
+@pytest.mark.parametrize("lidar_config", [None, [], "invalid", 42])
+def test_nested_lidar_config_must_be_a_mapping(lidar_config):
+    conf = _conf(9091)
+    conf["lidar_config"] = lidar_config
+    handler = DonkeyUnitySimHandler(conf)
+    sent = []
+    handler.client = SimpleNamespace(send_now=sent.append)
+
+    with patch("gym_donkeycar.envs.donkey_sim.time.sleep"), pytest.raises(ValueError, match="mapping"):
+        handler.send_config(conf)
+
+    assert sent == []
+
+
+def test_nested_lidar_invalid_geometry_is_rejected_before_any_send():
+    conf = _conf(9091)
+    conf["lidar_config"] = {"deg_per_sweep_inc": 0.0}
+    handler = DonkeyUnitySimHandler(conf)
+    sent = []
+    handler.client = SimpleNamespace(send_now=sent.append)
+
+    with patch("gym_donkeycar.envs.donkey_sim.time.sleep"), pytest.raises(ValueError, match="increment|sweep"):
+        handler.send_config(conf)
+
+    assert sent == []

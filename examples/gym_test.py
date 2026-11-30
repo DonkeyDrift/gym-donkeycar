@@ -14,19 +14,41 @@ import gym_donkeycar  # noqa: F401
 
 NUM_EPISODES = 3
 MAX_TIME_STEPS = 1000
+ENV_NAMES = [
+    "donkey-warehouse-v0",
+    "donkey-generated-roads-v0",
+    "donkey-avc-sparkfun-v0",
+    "donkey-generated-track-v0",
+    "donkey-roboracingleague-track-v0",
+    "donkey-waveshare-v0",
+    "donkey-minimonaco-track-v0",
+    "donkey-warren-track-v0",
+    "donkey-thunderhill-track-v0",
+    "donkey-circuit-launch-track-v0",
+    "donkey-mountain-track-v0",
+]
+
+
+def positive_int(value):
+    number = int(value)
+    if number <= 0:
+        raise argparse.ArgumentTypeError("must be a positive integer")
+    return number
 
 
 def test_track(env_name, conf, verbose=0, log_interval=10, log_file_handle=None):
     env = gym.make(env_name, conf=conf)
 
-    # make sure you have no track loaded
-    exit_scene(env)
+    try:
+        # make sure you have no track loaded
+        exit_scene(env)
 
-    simulate(env, verbose, log_interval, log_file_handle)
+        simulate(env, verbose, log_interval, log_file_handle)
 
-    # exit the scene and close the env
-    exit_scene(env)
-    env.close()
+        # exit the scene before closing the env
+        exit_scene(env)
+    finally:
+        env.close()
 
 
 def select_action(env):
@@ -241,23 +263,7 @@ def log_to_file(file_handle, message):
         file_handle.flush()
 
 
-if __name__ == "__main__":
-    # Initialize the donkey environment
-    # where env_name one of:
-    env_list = [
-        "donkey-warehouse-v0",
-        "donkey-generated-roads-v0",
-        "donkey-avc-sparkfun-v0",
-        "donkey-generated-track-v0",
-        "donkey-roboracingleague-track-v0",
-        "donkey-waveshare-v0",
-        "donkey-minimonaco-track-v0",
-        "donkey-warren-track-v0",
-        "donkey-thunderhill-track-v0",
-        "donkey-circuit-launch-track-v0",
-        "donkey-mountain-track-v0",
-    ]
-
+def build_parser():
     parser = argparse.ArgumentParser(description="gym_test")
     parser.add_argument(
         "--sim",
@@ -268,7 +274,7 @@ if __name__ == "__main__":
     parser.add_argument("--host", type=str, default="127.0.0.1", help="host to use for tcp")
     parser.add_argument("--port", type=int, default=9091, help="port to use for tcp")
     parser.add_argument(
-        "--env_name", type=str, default="all", help="name of donkey sim environment", choices=env_list + ["all"]
+        "--env_name", type=str, default="all", help="name of donkey sim environment", choices=ENV_NAMES + ["all"]
     )
     parser.add_argument(
         "--verbose",
@@ -277,12 +283,15 @@ if __name__ == "__main__":
         choices=[0, 1, 2, 3],
         help="verbosity level: 0=silent, 1=episode only, 2=every N steps, 3=every step",
     )
-    parser.add_argument("--log-interval", type=int, default=10, help="log every N steps when verbose=2 (default: 10)")
+    parser.add_argument("--log-interval", type=positive_int, default=10, help="log every N steps when verbose=2 (default: 10)")
     parser.add_argument(
         "--log-file", type=str, default=None, help="optional file path to log data (in addition to screen output)"
     )
+    return parser
 
-    args = parser.parse_args()
+
+if __name__ == "__main__":
+    args = build_parser().parse_args()
 
     conf = {
         "exe_path": args.sim,
@@ -319,7 +328,7 @@ if __name__ == "__main__":
             log_file_handle = None
 
     if args.env_name == "all":
-        for env_name in env_list:
+        for env_name in ENV_NAMES:
             test_track(env_name, conf, args.verbose, args.log_interval, log_file_handle)
 
     else:

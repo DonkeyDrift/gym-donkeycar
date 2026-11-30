@@ -25,7 +25,7 @@ class EchoHandler(asyncore.dispatcher_with_send):
     def handle_read(self):
         data = self.recv(8192)
         if data:
-            root.info("Server got %s" % data)
+            root.info("Server got %s", data)
             self.send(data)
 
 
@@ -45,13 +45,21 @@ class TestServer(asyncore.dispatcher):
         pair = self.accept()
         if pair is not None:
             sock, addr = pair
-            root.info("Incoming connection from %s" % repr(addr))
+            root.info("Incoming connection from %s", repr(addr))
             self.handler = EchoHandler(sock)
 
     def stop(self):
         root.info("Stoping Server")
         self.processing_loop = False
-        self.th.join()
+        try:
+            self.th.join()
+        finally:
+            try:
+                if self.handler is not None:
+                    self.handler.close()
+                    self.handler = None
+            finally:
+                self.close()
         root.info("Server stoped")
 
     def loop(self):
@@ -67,7 +75,7 @@ class SUT(SDClient):
         self.receivedCount = 0
 
     def on_msg_recv(self, json_packet):
-        root.info("Got %s" % json_packet)
+        root.info("Got %s", json_packet)
         self.receivedMsg = json_packet
         self.receivedCount += 1
 

@@ -17,6 +17,7 @@ import json
 import os
 import pathlib
 import stat
+import struct
 import subprocess
 import sys
 import time
@@ -176,6 +177,36 @@ def write_zip_with_symlink(path, name, target):
         info = zipfile.ZipInfo(name)
         info.external_attr = (stat.S_IFLNK | 0o777) << 16
         archive.writestr(info, target)
+    return path
+
+
+def write_zip_entries(path, entries):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with zipfile.ZipFile(str(path), "w") as archive:
+        for name, content in entries:
+            archive.writestr(name, content)
+    return path
+
+
+def write_zip_with_invalid_utf8_name(path, name, content):
+    """Mark a ZIP filename as UTF-8 and replace one name byte with invalid UTF-8."""
+    buffer = io.BytesIO()
+    with zipfile.ZipFile(buffer, "w") as archive:
+        archive.writestr(name, content)
+    payload = bytearray(buffer.getvalue())
+    with zipfile.ZipFile(io.BytesIO(payload)) as archive:
+        local_offset = archive.getinfo(name).header_offset
+    eocd_offset = payload.rfind(b"PK\x05\x06")
+    central_offset = struct.unpack_from("<I", payload, eocd_offset + 16)[0]
+    for header_offset, flag_offset, name_offset in (
+        (local_offset, 6, 30),
+        (central_offset, 8, 46),
+    ):
+        flags = struct.unpack_from("<H", payload, header_offset + flag_offset)[0]
+        struct.pack_into("<H", payload, header_offset + flag_offset, flags | 0x800)
+        payload[header_offset + name_offset] = 0xFF
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(payload)
     return path
 
 
@@ -396,6 +427,21 @@ def test_fetch_latest_cache_is_channel_isolated(tmp_path, monkeypatch):
     assert len(calls) == 2  # prerelease misses the stable cache and hits the API
 
 
+def test_fetch_latest_cache_is_repository_isolated(tmp_path, monkeypatch):
+    payload = github_release_payload(tag="v1.0.0")
+    install_urlopen(monkeypatch, lambda request, timeout: FakeResponse(json.dumps(payload).encode()))
+    first = su.SimulatorUpdater(root=str(tmp_path), repo="owner/first")
+    assert first.fetch_latest().tag == "v1.0.0"
+    assert json.loads((tmp_path / "last_check.json").read_text())["repo"] == "owner/first"
+
+    calls = install_urlopen(monkeypatch, lambda request, timeout: AssertionError("second repo accessed network"))
+    second = su.SimulatorUpdater(root=str(tmp_path), repo="owner/second")
+    assert second._read_cached_release() is None
+    with pytest.raises(AssertionError, match="second repo accessed network"):
+        second.fetch_latest()
+    assert len(calls) == 1
+
+
 def test_fetch_latest_caches_within_24_hours(tmp_path, monkeypatch):
     payload = github_release_payload()
     calls = install_urlopen(monkeypatch, lambda request, timeout: FakeResponse(json.dumps(payload).encode()))
@@ -476,6 +522,45 @@ def test_fetch_latest_corrupted_cache_refetches(tmp_path, monkeypatch):
     assert updater.fetch_latest().tag == "v25.10.06"
     assert len(calls) == 1
     assert json.loads((tmp_path / "last_check.json").read_text())["checked_at"]
+
+
+def test_fetch_latest_nonfinite_cached_asset_size_refetches(tmp_path, monkeypatch):
+    cache = {
+        "checked_at": datetime.now(timezone.utc).isoformat(),
+        "repo": su.DEFAULT_SIMULATOR_UPDATE_REPO,
+        "channel": "stable",
+        "release": make_release().__dict__,
+    }
+    cache_text = json.dumps(cache).replace('"asset_size": 0', '"asset_size": 1e999')
+    (tmp_path / "last_check.json").write_text(cache_text)
+    payload = github_release_payload(size=123)
+    calls = install_urlopen(monkeypatch, lambda request, timeout: FakeResponse(json.dumps(payload).encode()))
+    updater = su.SimulatorUpdater(root=str(tmp_path))
+
+    release = updater.fetch_latest()
+
+    assert release.asset_size == 123
+    assert len(calls) == 1
+
+
+@pytest.mark.parametrize("asset_size", [float("inf"), float("nan"), -1, su._MAX_ASSET_SIZE + 1, 1.5, True])
+def test_get_installed_rejects_invalid_asset_size(tmp_path, asset_size):
+    executable = tmp_path / "versions" / "v1" / "donkey_sim"
+    executable.parent.mkdir(parents=True)
+    executable.write_bytes(b"x")
+    current = write_current_json(tmp_path, "v1", str(executable))
+    current["asset_size"] = asset_size
+    (tmp_path / "current.json").write_text(json.dumps(current))
+
+    with pytest.raises(su.SimulatorUpdateError, match="asset_size"):
+        su.SimulatorUpdater(root=str(tmp_path)).get_installed()
+
+
+def test_get_installed_wraps_deeply_nested_current_json(tmp_path):
+    (tmp_path / "current.json").write_text('{"nested":' + "[" * 2000 + "0" + "]" * 2000 + "}")
+
+    with pytest.raises(su.SimulatorUpdateError, match="cannot read.*current.json"):
+        su.SimulatorUpdater(root=str(tmp_path)).get_installed()
 
 
 def test_fetch_latest_rate_limit_raises(tmp_path, monkeypatch):
@@ -858,6 +943,86 @@ def test_stage_progress_callback_reports_bytes(tmp_path, monkeypatch):
     assert all(b >= a for (a, _), (b, _) in zip(reports, reports[1:]))
 
 
+def test_stage_progress_callback_may_clean_without_deadlock(tmp_path):
+    zip_path = write_zip(
+        tmp_path / "progress.zip",
+        {"DonkeySimMac/donkey_sim.app/Contents/MacOS/donkey_sim": b"#!/bin/sh\n"},
+    )
+    root = tmp_path / "managed"
+    script = (
+        "import hashlib, importlib.util, pathlib\n"
+        "p = pathlib.Path(%r)\n" % str(_MODULE_FILE)
+        + "spec = importlib.util.spec_from_file_location('gym_donkeycar.core.simulator_updater', p)\n"
+        "m = importlib.util.module_from_spec(spec)\n"
+        "spec.loader.exec_module(m)\n"
+        "payload = pathlib.Path(%r).read_bytes()\n" % str(zip_path) + "class Response:\n"
+        "    status = 200\n"
+        "    def read(self, size=-1):\n"
+        "        data, self._payload = self._payload[:size], self._payload[size:]\n"
+        "        return data\n"
+        "    def close(self): pass\n"
+        "def urlopen(request, timeout=None):\n"
+        "    response = Response()\n"
+        "    response._payload = payload\n"
+        "    return response\n"
+        "m.urllib.request.urlopen = urlopen\n"
+        "called = []\n"
+        "def progress(done, total):\n"
+        "    if not called:\n"
+        "        called.append(True)\n"
+        "        updater.clean()\n"
+        "updater = m.SimulatorUpdater(root=%r, progress=progress)\n" % str(root)
+        + "release = m.SimulatorRelease('v1', 'DonkeySimMac.zip', 'https://downloads.invalid/x', len(payload), "
+        "'sha256:' + hashlib.sha256(payload).hexdigest(), '')\n"
+        "staged = updater.stage_update(release)\n"
+        "assert called and pathlib.Path(staged['staging_dir']).is_dir()\n"
+        "print('ok')\n"
+    )
+
+    result = subprocess.run([sys.executable, "-c", script], capture_output=True, text=True, timeout=15, check=False)
+
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.strip() == "ok"
+
+
+def test_stage_progress_callback_cannot_recursively_stage(tmp_path):
+    zip_path = write_zip(
+        tmp_path / "recursive-progress.zip",
+        {"DonkeySimMac/donkey_sim.app/Contents/MacOS/donkey_sim": b"#!/bin/sh\n"},
+    )
+    root = tmp_path / "managed"
+    script = (
+        "import hashlib, importlib.util, pathlib\n"
+        "p = pathlib.Path(%r)\n" % str(_MODULE_FILE)
+        + "spec = importlib.util.spec_from_file_location('gym_donkeycar.core.simulator_updater', p)\n"
+        "m = importlib.util.module_from_spec(spec)\n"
+        "spec.loader.exec_module(m)\n"
+        "payload = pathlib.Path(%r).read_bytes()\n" % str(zip_path) + "class Response:\n"
+        "    status = 200\n"
+        "    def read(self, size=-1):\n"
+        "        data, self._payload = self._payload[:size], self._payload[size:]\n"
+        "        return data\n"
+        "    def close(self): pass\n"
+        "def urlopen(request, timeout=None):\n"
+        "    response = Response()\n"
+        "    response._payload = payload\n"
+        "    return response\n"
+        "m.urllib.request.urlopen = urlopen\n"
+        "release = m.SimulatorRelease('v1', 'DonkeySimMac.zip', 'https://downloads.invalid/x', len(payload), "
+        "'sha256:' + hashlib.sha256(payload).hexdigest(), '')\n"
+        "def progress(done, total):\n"
+        "    updater.stage_update(release)\n"
+        "updater = m.SimulatorUpdater(root=%r, progress=progress)\n" % str(root) + "updater.stage_update(release)\n"
+    )
+
+    result = subprocess.run([sys.executable, "-c", script], capture_output=True, text=True, timeout=5, check=False)
+
+    assert result.returncode != 0
+    assert "recursive stage_update()" in result.stderr
+    assert not list(root.glob(".staging-*"))
+    assert not (root / "staged.json").exists()
+
+
 def test_stage_reuses_verified_existing_download(tmp_path, monkeypatch):
     payload = mac_zip_bytes()
     release = make_release(asset_size=len(payload), asset_sha256=digest_of(payload))
@@ -926,6 +1091,71 @@ def test_extract_rejects_parent_traversal(tmp_path):
     assert not (tmp_path / "evil.txt").exists()
 
 
+def test_stage_rejects_normalized_duplicate_executable_entries(tmp_path, monkeypatch):
+    entry = "DonkeySimMac/donkey_sim.app/Contents/MacOS/donkey_sim"
+    duplicate = "./DonkeySimMac//donkey_sim.app/Contents/./MacOS/donkey_sim"
+    payload = write_zip_entries(tmp_path / "duplicate.zip", [(entry, b"first"), (duplicate, b"second")]).read_bytes()
+    release = make_release(asset_size=len(payload), asset_sha256=digest_of(payload))
+    install_urlopen(monkeypatch, lambda request, timeout: FakeResponse(payload))
+    updater = su.SimulatorUpdater(root=str(tmp_path))
+
+    with pytest.raises(su.SimulatorUpdateError, match="duplicate"):
+        updater.stage_update(release)
+
+    assert not list(tmp_path.glob(".staging-*"))
+    assert not (tmp_path / "staged.json").exists()
+
+
+def test_stage_rejects_case_colliding_executable_entries(tmp_path, monkeypatch):
+    entries = [
+        ("DonkeySimMac/donkey_sim.app/Contents/MacOS/donkey_sim", b"first"),
+        ("donkeysimmac/donkey_sim.app/Contents/MacOS/donkey_sim", b"second"),
+    ]
+    payload = write_zip_entries(tmp_path / "case.zip", entries).read_bytes()
+    release = make_release(asset_size=len(payload), asset_sha256=digest_of(payload))
+    install_urlopen(monkeypatch, lambda request, timeout: FakeResponse(payload))
+    updater = su.SimulatorUpdater(root=str(tmp_path))
+
+    with pytest.raises(su.SimulatorUpdateError, match="case-colliding"):
+        updater.stage_update(release)
+
+    assert not list(tmp_path.glob(".staging-*"))
+    assert not (tmp_path / "staged.json").exists()
+
+
+@pytest.mark.parametrize(
+    "entries",
+    [
+        [("foo", b"file"), ("foo/bar", b"child")],
+        [("foo/bar", b"child"), ("foo", b"file")],
+    ],
+)
+def test_extract_rejects_file_directory_conflicts(tmp_path, entries):
+    zip_path = write_zip_entries(tmp_path / "conflict.zip", entries)
+    staging = tmp_path / "staging"
+    staging.mkdir()
+
+    with pytest.raises(su.SimulatorUpdateError, match="conflicts"):
+        su.SimulatorUpdater(root=str(tmp_path))._extract(zip_path, staging)
+
+    assert list(staging.iterdir()) == []
+
+
+def test_stage_normalizes_backslash_and_dot_components(tmp_path, monkeypatch):
+    entry = r".\DonkeySimMac\\donkey_sim.app\.\Contents\\MacOS\donkey_sim"
+    payload = write_zip_entries(tmp_path / "backslash.zip", [(entry, b"#!/bin/sh\n")]).read_bytes()
+    release = make_release(asset_size=len(payload), asset_sha256=digest_of(payload))
+    install_urlopen(monkeypatch, lambda request, timeout: FakeResponse(payload))
+    updater = su.SimulatorUpdater(root=str(tmp_path))
+
+    staged = updater.stage_update(release)
+
+    expected = pathlib.Path(staged["staging_dir"]) / "DonkeySimMac" / "donkey_sim.app" / "Contents" / "MacOS" / "donkey_sim"
+    assert pathlib.Path(staged["executable"]) == expected
+    assert expected.read_bytes() == b"#!/bin/sh\n"
+    assert not any("\\" in part for path in pathlib.Path(staged["staging_dir"]).rglob("*") for part in path.parts)
+
+
 def test_extract_rejects_symlink_entries(tmp_path):
     updater = su.SimulatorUpdater(root=str(tmp_path))
     zip_path = write_zip_with_symlink(tmp_path / "link.zip", "DonkeySimMac/link.txt", "/etc/passwd")
@@ -934,6 +1164,95 @@ def test_extract_rejects_symlink_entries(tmp_path):
     with pytest.raises(su.SimulatorUpdateError, match="symbolic link"):
         updater._extract(zip_path, staging)
     assert not (tmp_path / "staging" / "DonkeySimMac" / "link.txt").exists()
+
+
+def test_extract_rejects_reserved_version_metadata(tmp_path, monkeypatch):
+    buffer = io.BytesIO()
+    with zipfile.ZipFile(buffer, "w") as archive:
+        archive.writestr("DonkeySimMac/donkey_sim.app/Contents/MacOS/donkey_sim", b"#!/bin/sh\n")
+        archive.writestr("./version.json", json.dumps({"tag": "v999"}))
+    payload = buffer.getvalue()
+    release = make_release(tag="v1", asset_size=len(payload), asset_sha256=digest_of(payload))
+    install_urlopen(monkeypatch, lambda request, timeout: FakeResponse(payload))
+    updater = su.SimulatorUpdater(root=str(tmp_path))
+
+    with pytest.raises(su.SimulatorUpdateError, match="reserved version metadata"):
+        updater.stage_update(release)
+
+    assert not list(tmp_path.glob(".staging-*"))
+    assert not (tmp_path / "staged.json").exists()
+
+
+@pytest.mark.parametrize("budget", ["entry", "cumulative", "count"])
+def test_stage_enforces_extraction_budgets(tmp_path, monkeypatch, budget):
+    files = {
+        "DonkeySimMac/donkey_sim.app/Contents/MacOS/donkey_sim": b"#!/bin/sh\n",
+        "DonkeySimMac/large.bin": b"x" * 2048,
+    }
+    buffer = io.BytesIO()
+    with zipfile.ZipFile(buffer, "w", zipfile.ZIP_DEFLATED) as archive:
+        for name, content in files.items():
+            archive.writestr(name, content)
+    payload = buffer.getvalue()
+    if budget == "entry":
+        monkeypatch.setattr(su, "_MAX_ZIP_ENTRY_BYTES", 1024)
+        message = "per-entry size limit"
+    elif budget == "cumulative":
+        monkeypatch.setattr(su, "_MAX_ZIP_TOTAL_BYTES", 1024)
+        message = "cumulative size limit"
+    else:
+        monkeypatch.setattr(su, "_MAX_ZIP_ENTRIES", 1)
+        message = "entry-count limit"
+    release = make_release(asset_size=len(payload), asset_sha256=digest_of(payload))
+    install_urlopen(monkeypatch, lambda request, timeout: FakeResponse(payload))
+    updater = su.SimulatorUpdater(root=str(tmp_path))
+
+    with pytest.raises(su.SimulatorUpdateError, match=message):
+        updater.stage_update(release)
+
+    assert not list(tmp_path.glob(".staging-*"))
+    assert not (tmp_path / "staged.json").exists()
+
+
+def test_stage_wraps_invalid_utf8_zip_name_and_cleans_staging(tmp_path, monkeypatch):
+    zip_path = write_zip_with_invalid_utf8_name(
+        tmp_path / "invalid-name.zip",
+        "DonkeySimMac/donkey_sim.app/Contents/MacOS/donkey_sim",
+        b"#!/bin/sh\n",
+    )
+    payload = zip_path.read_bytes()
+    release = make_release(asset_size=len(payload), asset_sha256=digest_of(payload))
+    install_urlopen(monkeypatch, lambda request, timeout: FakeResponse(payload))
+    updater = su.SimulatorUpdater(root=str(tmp_path))
+
+    with pytest.raises(su.SimulatorUpdateError, match="not a valid zip"):
+        updater.stage_update(release)
+
+    assert not list(tmp_path.glob(".staging-*"))
+    assert not (tmp_path / "staged.json").exists()
+
+
+def test_stage_wraps_corrupt_deflate_and_cleans_staging(tmp_path, monkeypatch):
+    entry = "DonkeySimMac/donkey_sim.app/Contents/MacOS/donkey_sim"
+    buffer = io.BytesIO()
+    with zipfile.ZipFile(buffer, "w", zipfile.ZIP_DEFLATED) as archive:
+        archive.writestr(entry, b"#!/bin/sh\nexit 0\n" * 32)
+    payload = bytearray(buffer.getvalue())
+    with zipfile.ZipFile(io.BytesIO(payload)) as archive:
+        info = archive.getinfo(entry)
+    name_length, extra_length = struct.unpack_from("<HH", payload, info.header_offset + 26)
+    data_offset = info.header_offset + 30 + name_length + extra_length
+    payload[data_offset] = (payload[data_offset] & 0xF8) | 0x07  # invalid DEFLATE block type
+    payload = bytes(payload)
+    release = make_release(asset_size=len(payload), asset_sha256=digest_of(payload))
+    install_urlopen(monkeypatch, lambda request, timeout: FakeResponse(payload))
+    updater = su.SimulatorUpdater(root=str(tmp_path))
+
+    with pytest.raises(su.SimulatorUpdateError, match="failed to extract"):
+        updater.stage_update(release)
+
+    assert not list(tmp_path.glob(".staging-*"))
+    assert not (tmp_path / "staged.json").exists()
 
 
 def test_extract_preserves_safe_helper_permissions(tmp_path):
@@ -1192,19 +1511,53 @@ def test_apply_moves_staging_and_writes_current(tmp_path, monkeypatch):
     assert installed.executable == record.executable
 
 
-def test_apply_reuses_existing_version_dir(tmp_path, monkeypatch):
+def test_apply_reuses_only_verified_identical_version_dir(tmp_path, monkeypatch):
     updater = _stage_via_fake(tmp_path, monkeypatch)
-    version_dir, existing_executable = make_installed_version(tmp_path, "v25.10.06")
-    (version_dir / "PREEXISTING").write_text("keep me")
-    version_dir.joinpath("version.json").unlink()
+    first = updater.apply_staged_update()
+    payload = mac_zip_bytes()
+    release = make_release(asset_size=len(payload), asset_sha256=digest_of(payload))
+    updater.stage_update(release)
 
     record = updater.apply_staged_update()
 
-    assert record.executable == str(existing_executable)
-    assert (version_dir / "PREEXISTING").read_text() == "keep me"
-    assert (version_dir / "version.json").is_file()
-    assert not (tmp_path / "staged.json").exists()
+    assert record.executable == first.executable
+    assert (tmp_path / "staged.json").exists() is False
     assert not list(tmp_path.glob(".staging-*"))
+
+
+def test_apply_rejects_unverified_existing_target(tmp_path, monkeypatch):
+    updater = _stage_via_fake(tmp_path, monkeypatch)
+    staged = json.loads((tmp_path / "staged.json").read_text())
+    attacker = tmp_path / "versions" / "v25.10.06" / "DonkeySimMac" / "donkey_sim.app" / "Contents" / "MacOS" / "donkey_sim"
+    attacker.parent.mkdir(parents=True)
+    attacker.write_bytes(b"attacker executable")
+
+    with pytest.raises(su.SimulatorUpdateError, match="unverified"):
+        updater.apply_staged_update()
+
+    assert attacker.read_bytes() == b"attacker executable"
+    assert pathlib.Path(staged["staging_dir"]).is_dir()
+    assert not (tmp_path / "current.json").exists()
+
+
+def test_apply_rejects_changed_bytes_under_same_tag(tmp_path, monkeypatch):
+    updater = _stage_via_fake(tmp_path, monkeypatch)
+    original = updater.apply_staged_update()
+    original_current = (tmp_path / "current.json").read_bytes()
+    original_metadata = (tmp_path / "versions" / "v25.10.06" / "version.json").read_bytes()
+    new_payload = mac_zip_bytes(content=b"#!/bin/sh\necho changed\n")
+    new_release = make_release(asset_size=len(new_payload), asset_sha256=digest_of(new_payload))
+    install_urlopen(monkeypatch, lambda request, timeout: FakeResponse(new_payload))
+    staged = updater.stage_update(new_release)
+
+    with pytest.raises(su.SimulatorUpdateError, match="does not match staged release"):
+        updater.apply_staged_update()
+
+    assert pathlib.Path(original.executable).read_bytes() == b"#!/bin/sh\nexit 0\n"
+    assert (tmp_path / "current.json").read_bytes() == original_current
+    assert (tmp_path / "versions" / "v25.10.06" / "version.json").read_bytes() == original_metadata
+    assert pathlib.Path(staged["staging_dir"]).is_dir()
+    assert (tmp_path / "staged.json").is_file()
 
 
 @pytest.mark.parametrize("location", ["outside", "non-staging-root-child"])
@@ -1314,9 +1667,13 @@ def test_apply_rolls_back_move_when_current_write_fails(tmp_path, monkeypatch):
 
 def test_apply_keeps_staging_when_reusing_target_and_current_write_fails(tmp_path, monkeypatch):
     updater = _stage_via_fake(tmp_path, monkeypatch)
+    updater.apply_staged_update()
+    original_current = (tmp_path / "current.json").read_bytes()
+    payload = mac_zip_bytes()
+    release = make_release(asset_size=len(payload), asset_sha256=digest_of(payload))
+    updater.stage_update(release)
     staged = json.loads((tmp_path / "staged.json").read_text())
     staging_dir = pathlib.Path(staged["staging_dir"])
-    make_installed_version(tmp_path, "v25.10.06")
     original_atomic_write = su._atomic_write_json
 
     def fail_current(path, data):
@@ -1330,7 +1687,7 @@ def test_apply_keeps_staging_when_reusing_target_and_current_write_fails(tmp_pat
 
     assert staging_dir.is_dir()
     assert (tmp_path / "staged.json").is_file()
-    assert not (tmp_path / "current.json").exists()
+    assert (tmp_path / "current.json").read_bytes() == original_current
 
     monkeypatch.setattr(su, "_atomic_write_json", original_atomic_write)
     record = updater.apply_staged_update()
@@ -1386,6 +1743,22 @@ def test_apply_corrupted_staged_raises(tmp_path):
         updater.apply_staged_update()
 
 
+def test_apply_rejects_nonfinite_staged_asset_size(tmp_path):
+    (tmp_path / "staged.json").write_text(
+        json.dumps(
+            {
+                "tag": "v1",
+                "staging_dir": str(tmp_path / ".staging-v1-test"),
+                "executable": str(tmp_path / ".staging-v1-test" / "donkey_sim"),
+                "asset_size": float("inf"),
+            }
+        )
+    )
+
+    with pytest.raises(su.SimulatorUpdateError, match="asset_size"):
+        su.SimulatorUpdater(root=str(tmp_path)).apply_staged_update()
+
+
 def test_apply_waits_for_pid(tmp_path, monkeypatch):
     updater = _stage_via_fake(tmp_path, monkeypatch)
     with spawn_sleeper(30) as sleeper:
@@ -1437,6 +1810,30 @@ def test_install_update_end_to_end(tmp_path, monkeypatch):
     assert updater.get_installed().tag == "v25.10.06"
     assert updater.check_for_update().update_available is False
     assert len(calls) == 2
+
+
+# ---------------------------------------------------------------------------
+# apply_staged_update concurrency
+# ---------------------------------------------------------------------------
+
+
+def test_apply_rejects_concurrently_replaced_staged_record(tmp_path, monkeypatch):
+    first_payload = mac_zip_bytes(content=b"#!/bin/sh\necho first\n")
+    second_payload = mac_zip_bytes(content=b"#!/bin/sh\necho second\n")
+    first_release = make_release(tag="v1.0.0", asset_size=len(first_payload), asset_sha256=digest_of(first_payload))
+    second_release = make_release(tag="v2.0.0", asset_size=len(second_payload), asset_sha256=digest_of(second_payload))
+    responses = iter([FakeResponse(first_payload), FakeResponse(second_payload)])
+    install_urlopen(monkeypatch, lambda request, timeout: next(responses))
+    updater = su.SimulatorUpdater(root=str(tmp_path))
+
+    first_staged = updater.stage_update(first_release)
+    updater.stage_update(second_release)
+
+    with pytest.raises(su.SimulatorUpdateError, match="staged update changed"):
+        updater.apply_staged_update(expected_staged=first_staged)
+
+    assert json.loads((tmp_path / "staged.json").read_text())["tag"] == "v2.0.0"
+    assert pathlib.Path(first_staged["staging_dir"]).is_dir()
 
 
 # ---------------------------------------------------------------------------
@@ -1548,6 +1945,60 @@ def test_clean_protects_staged_version(tmp_path):
     assert removed == ["v2"]
     assert old.is_dir()
     assert not new.exists()
+
+
+def test_clean_rejects_symlinked_versions_root_and_preserves_external_victim(tmp_path):
+    external = tmp_path / "external"
+    external_version, _ = make_installed_version(external, "v1")
+    victim = external_version / "victim.txt"
+    victim.write_text("keep me")
+    root = tmp_path / "managed"
+    root.mkdir()
+    try:
+        (root / "versions").symlink_to(external, target_is_directory=True)
+    except (OSError, NotImplementedError):
+        pytest.skip("directory symlinks are unavailable")
+
+    with pytest.raises(su.SimulatorUpdateError, match="symbolic link"):
+        su.SimulatorUpdater(root=str(root)).clean(keep_versions=1)
+
+    assert victim.read_text() == "keep me"
+    assert (root / "versions").is_symlink()
+
+
+def test_clean_protects_actual_current_executable_when_tag_mismatches(tmp_path):
+    tagged = _make_version_dirs(tmp_path, ["v1"])[0]
+    actual = _make_version_dirs(tmp_path, ["v2"])[0]
+    actual_executable = actual / "DonkeySimMac" / "donkey_sim.app" / "Contents" / "MacOS" / "donkey_sim"
+    write_current_json(tmp_path, "v1", str(actual_executable))
+    now = time.time()
+    os.utime(str(tagged), (now - 200, now - 200))
+    os.utime(str(actual), (now - 100, now - 100))
+
+    removed = su.SimulatorUpdater(root=str(tmp_path)).clean(keep_versions=1)
+
+    assert removed == []
+    assert tagged.is_dir()
+    assert actual.is_dir()
+    assert actual_executable.is_file()
+
+
+def test_clean_protects_staging_directory_through_path_alias(tmp_path):
+    _make_version_dirs(tmp_path, ["v2"])
+    staging = tmp_path / ".staging-v2-abcdef"
+    staging.mkdir()
+    (staging / "payload").write_text("keep me")
+    alias_parent = tmp_path / "alias"
+    alias_parent.mkdir()
+    aliased = alias_parent / ".." / staging.name
+    (tmp_path / "staged.json").write_text(
+        json.dumps({"tag": "v2", "staging_dir": str(aliased), "executable": str(staging / "payload")})
+    )
+
+    removed = su.SimulatorUpdater(root=str(tmp_path)).clean(keep_versions=1)
+
+    assert removed == []
+    assert (staging / "payload").read_text() == "keep me"
 
 
 def test_clean_ignores_non_version_dirs(tmp_path):

@@ -2,7 +2,7 @@
 History
 =======
 
-1.3.1 (WIP)
+1.4.4 (WIP)
 ------------------
 - **Major migration from OpenAI Gym to Gymnasium**
 

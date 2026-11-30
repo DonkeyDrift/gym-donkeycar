@@ -166,13 +166,16 @@ Exit codes: `0` success, `2` invalid arguments or installation state,
 
 ## Action space
 
-A permissable action is a numpy array of length two with first steering
-and throttle, respectively. E.g. `np.array([0,1])` goes straight at full
-speed, `np.array([-5,1])` turns left etc.
+A permissible action is a numpy array of length two with steering and
+throttle, respectively. By default, steering is in `[-1, 1]` and throttle is
+in `[0, 1]`. E.g. `np.array([0, 1])` goes straight at full speed,
+`np.array([-1, 1])` turns left etc.
 
-Action Space: Box(2,)
+Action Space: `Box(low=[-1.0, 0.0], high=[1.0, 1.0], shape=(2,), dtype=np.float32)`
 
 Action names: `['steer', 'throttle']`
+
+What you receive back on reset: `(obs, info)`.
 
 What you receive back on step:
 
@@ -180,10 +183,11 @@ What you receive back on step:
   (120,160,3))
 - reward: a reward that combines game over, how far from center and
   speed (max=1, min approx -2)
-- done: Boolean. Game over if cte > max_cte or hit != "none"
+- terminated: Boolean. Game over if cte > max_cte or hit != "none"
+- truncated: Boolean. True when an external time limit is reached.
 - info contains:
     - cte: Cross track error (how far from center line)
-    - positions: x,y,z
+    - pos: x,y,z
     - speed: positive forward, negative backward
     - hit: 'none' if all is good.
     - last_lap_time: time of last successful lap in seconds, 0.0 if there isn't one

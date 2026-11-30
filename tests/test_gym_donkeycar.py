@@ -3,7 +3,10 @@
 
 """Tests for `gym_donkeycar` package."""
 
+from types import SimpleNamespace
+
 import gymnasium as gym
+import numpy as np
 import pytest
 
 from gym_donkeycar.envs.donkey_env import (
@@ -21,6 +24,7 @@ from gym_donkeycar.envs.donkey_env import (
     WaveshareEnv,
     supply_defaults,
 )
+from gym_donkeycar.envs.donkey_sim import DonkeyUnitySimHandler
 
 env_list = [
     "donkey-warehouse-v0",
@@ -186,6 +190,38 @@ def test_observation_space_uses_camera_shape_after_config_is_sent(mocker):
     assert env.observation_space.shape == (3, 2, 3)
 
 
+def test_state_obs_rejects_rgb_array_before_starting_simulator(mocker):
+    proc_cls = mocker.patch("gym_donkeycar.envs.donkey_env.DonkeyUnityProcess")
+    sim_ctl = mocker.patch("gym_donkeycar.envs.donkey_env.DonkeyUnitySimContoller")
+
+    with pytest.raises(ValueError, match="state_obs.*rgb_array"):
+        DonkeyEnv(
+            "generated_track",
+            {"exe_path": "remote", "start_delay": 0.0, "state_obs": True},
+            render_mode="rgb_array",
+        )
+
+    proc_cls.assert_not_called()
+    sim_ctl.assert_not_called()
+
+
+def test_step_stops_after_first_terminal_substep(mocker):
+    sim_ctl = _mock_sim_classes(mocker)
+    viewer = sim_ctl.return_value
+    observation = np.zeros((8, 8, 3), dtype=np.uint8)
+    info = {"terminal": True}
+    viewer.observe.return_value = (observation, -1.0, True, info)
+    env = DonkeyEnv("generated_track", {"exe_path": "remote", "start_delay": 0.0, "frame_skip": 3})
+    action = np.array([0.25, 0.5], dtype=np.float32)
+
+    result = env.step(action)
+
+    assert result == (observation, -1.0, True, False, info)
+    viewer.take_action.assert_called_once_with(action)
+    viewer.observe.assert_called_once()
+    env.close()
+
+
 def test_reset_propagates_sync_timeout(mocker):
     sim_ctl = _mock_sim_classes(mocker)
     sim_ctl.return_value.reset.side_effect = TimeoutError("sync reset timed out")
@@ -195,4 +231,63 @@ def test_reset_propagates_sync_timeout(mocker):
     with pytest.raises(TimeoutError, match="sync reset"):
         env.reset()
 
+    env.close()
+
+
+def _env_with_reset_handler(mocker, sync_mode):
+    _mock_sim_classes(mocker)
+    env = DonkeyEnv(
+        "generated_track",
+        {"exe_path": "remote", "start_delay": 0.0, "sync_mode": sync_mode},
+    )
+    handler = DonkeyUnitySimHandler(
+        {
+            "level": "generated_track",
+            "max_cte": 8.0,
+            "cam_resolution": (8, 8, 3),
+            "log_level": 50,
+            "sync_mode": sync_mode,
+        }
+    )
+    handler.loaded = True
+    queued = []
+    handler.client = SimpleNamespace(
+        is_connected=lambda: True,
+        send_now=queued.append,
+        queue_message=queued.append,
+        do_process_msgs=True,
+    )
+    observation = np.zeros((8, 8, 3), dtype=np.uint8)
+    env.viewer = SimpleNamespace(
+        handler=handler,
+        reset=lambda seed=None: handler.send_reset_car(seed=seed),
+        observe=lambda: (observation, 0.0, False, {}),
+        quit=lambda: None,
+    )
+    return env, queued
+
+
+def test_reset_queues_only_reset_car_in_sync_mode(mocker):
+    env, queued = _env_with_reset_handler(mocker, sync_mode=True)
+    sleep = mocker.patch("gym_donkeycar.envs.donkey_env.time.sleep")
+
+    observation, info = env.reset(seed=5)
+
+    assert [message["msg_type"] for message in queued] == ["reset_car"]
+    assert queued[0]["seed"] == 5
+    assert observation.shape == (8, 8, 3)
+    assert info == {}
+    sleep.assert_not_called()
+    env.close()
+
+
+def test_reset_preserves_async_handbrake_controls(mocker):
+    env, queued = _env_with_reset_handler(mocker, sync_mode=False)
+    sleep = mocker.patch("gym_donkeycar.envs.donkey_env.time.sleep")
+
+    env.reset(seed=5)
+
+    assert [message["msg_type"] for message in queued] == ["control", "reset_car", "control"]
+    assert all(message["brake"] == "1.0" for message in (queued[0], queued[2]))
+    assert sleep.call_args_list == [mocker.call(0.1), mocker.call(0.1)]
     env.close()

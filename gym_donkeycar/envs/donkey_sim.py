@@ -8,9 +8,12 @@ import base64
 import logging
 import math
 import os
+import random
 import time
 import types
+from collections.abc import Mapping
 from io import BytesIO
+from numbers import Integral, Real
 from typing import Any, Callable, Dict, List, Optional, Tuple, Union
 
 import numpy as np
@@ -26,22 +29,28 @@ from gym_donkeycar.core.message import IMesgHandler
 from gym_donkeycar.core.sim_client import SimClient
 
 
-def _decode_jpeg_to_rgb(jpg_bytes: bytes) -> np.ndarray:
-    """JPEG bytes -> RGB ndarray。
+def _decode_jpeg_to_rgb(jpg_bytes: bytes) -> Optional[np.ndarray]:
+    """JPEG bytes -> RGB ndarray, or None when the payload is not decodable.
 
     cv2 路径优先:解码期释放 GIL 且比 PIL 快——车端进程里采集线程要与 WebRTC
     编码、车辆主循环抢 GIL,PIL 慢路径会把遥测消费速率拖低,TCP 管道反压回
     模拟器发送线程,源帧率被钉在 ~52Hz(见 SDClient.connect 的大缓冲注释)。
     """
-    if cv2 is not None:
-        img = cv2.imdecode(np.frombuffer(jpg_bytes, dtype=np.uint8), cv2.IMREAD_COLOR)
-        if img is not None:
-            return cv2.cvtColor(img, cv2.COLOR_BGR2RGB)
-    image = Image.open(BytesIO(jpg_bytes))
-    # 模拟器可以按 img_enc 送 RGB/RGBA/灰度帧;observation_space 固定为
-    # (H, W, 3) uint8,非 RGB 模式直接 np.asarray 会得到 4 通道或二维缓冲,
-    # 喂进(env)后训练侧 shape 断言全炸。统一转 RGB。
-    return np.asarray(image.convert("RGB"))
+    try:
+        if cv2 is not None:
+            img = cv2.imdecode(np.frombuffer(jpg_bytes, dtype=np.uint8), cv2.IMREAD_COLOR)
+            if img is not None:
+                return cv2.cvtColor(img, cv2.COLOR_BGR2RGB)
+        with Image.open(BytesIO(jpg_bytes)) as image:
+            # 模拟器可以按 img_enc 送 RGB/RGBA/灰度帧;observation_space 固定为
+            # (H, W, 3) uint8,非 RGB 模式直接 np.asarray 会得到 4 通道或二维缓冲,
+            # 喂进(env)后训练侧 shape 断言全炸。统一转 RGB。
+            return np.asarray(image.convert("RGB"))
+    except Exception:
+        # Decode failures are bad telemetry, not dead sockets. The caller keeps
+        # the last valid frame and can accept the next message on this connection.
+        logger.warning("discarding corrupt simulator image", exc_info=True)
+        return None
 
 
 logger = logging.getLogger(__name__)
@@ -182,6 +191,31 @@ class DonkeyUnitySimContoller:
 
 class DonkeyUnitySimHandler(IMesgHandler):
     OBS_VECTOR_SIZE = 8
+    NUMERIC_TELEMETRY_FIELDS = (
+        ("pos_x", "x"),
+        ("pos_y", "y"),
+        ("pos_z", "z"),
+        ("speed", "speed"),
+        ("gyro_x", "gyro_x"),
+        ("gyro_y", "gyro_y"),
+        ("gyro_z", "gyro_z"),
+        ("accel_x", "accel_x"),
+        ("accel_y", "accel_y"),
+        ("accel_z", "accel_z"),
+        ("vel_x", "vel_x"),
+        ("vel_y", "vel_y"),
+        ("vel_z", "vel_z"),
+        ("roll", "roll"),
+        ("pitch", "pitch"),
+        ("yaw", "yaw"),
+        ("cte", "cte"),
+        ("collision_impulse", "collision_impulse"),
+        ("stuck_time", "stuck_time"),
+        ("lap", "lap"),
+        ("frame_id", "frame_id"),
+        ("activeNode", "active_node"),
+        ("totalNodes", "total_nodes"),
+    )
 
     def __init__(self, conf: Dict[str, Any]):
         self.conf = conf
@@ -195,6 +229,7 @@ class DonkeyUnitySimHandler(IMesgHandler):
         self.sync_time_step = conf.get("sync_time_step", 0.05)
         self.state_obs = conf.get("state_obs", False)
         self.spawn_cfg = conf.get("spawn_cfg", None)
+        self._spawn_rng = random.Random()
         self.done_on_flip = conf.get("done_on_flip", True)
         # 训练专用:连接中断或等不到新遥测时抛异常(毒化可见),而非静默返回陈旧观测
         self.raise_on_stale = conf.get("raise_on_stale", False)
@@ -210,7 +245,7 @@ class DonkeyUnitySimHandler(IMesgHandler):
         # 同步/异步通用,无需 dt)。
         self.no_progress_timeout = float(conf.get("no_progress_timeout", 0.0))
         self.no_progress_dist = float(conf.get("no_progress_dist", 1.0))
-        self._np_window = []  # [(wall_time, 累计位移)]
+        self._np_window = []  # [(monotonic_time, 累计位移)]
         self._np_last_pos = None
         # INFLIGHT: 在飞指令入观测(8→12 维)。默认关,保护历史基线。
         # obs = [...8维状态, a_{k-1}.steer, a_{k-1}.thr, a_{k-2}.steer, a_{k-2}.thr]
@@ -219,6 +254,7 @@ class DonkeyUnitySimHandler(IMesgHandler):
 
         # sensor size - height, width, depth
         self.camera_img_size = conf["cam_resolution"]
+        self.camera_img_size_b = self.camera_img_size
         self.image_array = np.zeros(self.camera_img_size, dtype=np.uint8)
         self.image_array_b = None
         self.last_obs = self.image_array
@@ -339,6 +375,17 @@ class DonkeyUnitySimHandler(IMesgHandler):
     def send_config(self, conf: Dict[str, Any]) -> None:
         if "degPerSweepInc" in conf:
             raise ValueError("LIDAR config keys were renamed to use snake_case name instead of CamelCase")
+        if "lidar_config" in conf:
+            lidar_config = conf["lidar_config"]
+            if not isinstance(lidar_config, Mapping):
+                raise ValueError("lidar_config must be a mapping")
+            if "degPerSweepInc" in lidar_config:
+                raise ValueError("LIDAR config keys were renamed to use snake_case name instead of CamelCase")
+            self._validate_lidar_geometry(
+                lidar_config.get("deg_per_sweep_inc", 2.0),
+                lidar_config.get("max_range", 50.0),
+                lidar_config.get("num_sweeps_levels", 1),
+            )
 
         logger.info("sending car config.")
         # both ways work, car_config shouldn't interfere with other config, so keeping the two alternative
@@ -409,14 +456,28 @@ class DonkeyUnitySimHandler(IMesgHandler):
                     "fps",
                 ],
             )
+            height, width, depth = self.camera_img_size
+            img_w = cam_config_b.get("img_w")
+            img_h = cam_config_b.get("img_h")
+            img_d = cam_config_b.get("img_d")
+            if isinstance(img_w, (int, np.integer)) and not isinstance(img_w, bool) and img_w > 0:
+                width = img_w
+            else:
+                cam_config_b["img_w"] = width
+            if isinstance(img_h, (int, np.integer)) and not isinstance(img_h, bool) and img_h > 0:
+                height = img_h
+            else:
+                cam_config_b["img_h"] = height
+            if isinstance(img_d, (int, np.integer)) and not isinstance(img_d, bool) and img_d > 0:
+                depth = img_d
+            else:
+                cam_config_b["img_d"] = depth
+            self.camera_img_size_b = (height, width, depth)
             self.send_cam_config(**cam_config_b, msg_type="cam_config_b")
             logger.info(f"done sending cam config B. {cam_config_b}")
-            self.image_array_b = np.zeros(self.camera_img_size, dtype=np.uint8)
+            self.image_array_b = np.zeros(self.camera_img_size_b, dtype=np.uint8)
 
         if "lidar_config" in conf.keys():
-            if "degPerSweepInc" in conf:
-                raise ValueError("LIDAR config keys were renamed to use snake_case name instead of CamelCase")
-
             lidar_config = self.extract_keys(
                 conf["lidar_config"],
                 [
@@ -523,21 +584,30 @@ class DonkeyUnitySimHandler(IMesgHandler):
 
     def reset(self, seed: Optional[int] = None) -> None:
         logger.debug("reseting")
+
+        if self.sync_mode:
+            client = self.client
+            if client is None or not getattr(client, "do_process_msgs", True) or not client.is_connected():
+                raise ConnectionError("simulator disconnected before sync reset")
+
         self.timer.reset()
 
         if self.sync_mode:
             # 同步模式:先清状态,再发 reset_car,自旋等模拟器的 reset 应答帧
             # (timeScale=0 下没有异步流,必须先等到应答再让上层 observe)
-            # deadline 用单调钟:NTP 跳变不会把 10s 等待变成 0s 或无穷(与
-            # observe() 的超时口径一致)。
-            self._clear_episode_state()
+            # Capture the frame id before sending: the acknowledgement can be
+            # handled synchronously inside queue_message(), before it returns.
+            last_frame_id = self.frame_id
+            self._clear_episode_state(reset_frame_id=False)
             self.send_reset_car(seed=seed)
+            client = self.client
+            if client is None or not getattr(client, "do_process_msgs", True) or not client.is_connected():
+                raise ConnectionError("simulator disconnected during sync reset")
             deadline = time.monotonic() + 10.0
-            last = self.time_received
-            while self.time_received == last:
+            while self.frame_id == last_frame_id and self.steps_since_reset == 0:
                 client = self.client
-                if client is None or not getattr(client, "do_process_msgs", True):
-                    break
+                if client is None or not getattr(client, "do_process_msgs", True) or not client.is_connected():
+                    raise ConnectionError("simulator disconnected while waiting for sync reset")
                 if time.monotonic() > deadline:
                     logger.warning("reset: timeout waiting for sync reset answer frame")
                     raise TimeoutError("sync reset timed out waiting for an answer frame")
@@ -548,7 +618,7 @@ class DonkeyUnitySimHandler(IMesgHandler):
             time.sleep(1)
             self._clear_episode_state()
 
-    def _clear_episode_state(self) -> None:
+    def _clear_episode_state(self, *, reset_frame_id: bool = True) -> None:
         self.steps_since_reset = 0
         self.image_array = np.zeros(self.camera_img_size, dtype=np.uint8)
         self.image_array_b = None
@@ -591,7 +661,8 @@ class DonkeyUnitySimHandler(IMesgHandler):
         self.flipped = False
         self.stuck_time = 0.0
         self.lap = 0
-        self.frame_id = 0
+        if reset_frame_id:
+            self.frame_id = 0
         self.active_node = 0
         # 奖励 v2 无进展滑窗复位(episode 边界不清零会跨局误杀)
         self._np_window = []
@@ -608,10 +679,37 @@ class DonkeyUnitySimHandler(IMesgHandler):
         return self.camera_img_size
 
     def take_action(self, action: np.ndarray) -> None:
+        try:
+            values = np.asarray(action)
+        except (TypeError, ValueError) as exc:
+            raise ValueError("action must contain exactly two finite in-bounds numbers") from exc
+        if values.shape != (2,):
+            raise ValueError("action must contain exactly two finite in-bounds numbers")
+
+        steer, throttle = values
+        for name, value in (("steering", steer), ("throttle", throttle)):
+            if isinstance(value, (bool, np.bool_)) or not isinstance(value, Real) or not math.isfinite(value):
+                raise ValueError(f"action {name} must be a finite number")
+
+        steer_limit = float(self.conf.get("steer_limit", 1.0))
+        throttle_min = float(self.conf.get("throttle_min", 0.0))
+        throttle_max = float(self.conf.get("throttle_max", 1.0))
+        if not -steer_limit <= steer <= steer_limit:
+            raise ValueError(f"action steering must be between {-steer_limit} and {steer_limit}")
+        if not throttle_min <= throttle <= throttle_max:
+            raise ValueError(f"action throttle must be between {throttle_min} and {throttle_max}")
+
+        # Inflight observations are float32, so reject values that overflow
+        # during that conversion before mutating history or queuing a control.
+        with np.errstate(over="ignore", invalid="ignore"):
+            inflight_action = np.asarray([steer, throttle], dtype=np.float32)
+        if not np.isfinite(inflight_action).all():
+            raise ValueError("action values must remain finite as float32")
+
         if self.obs_inflight:
             self._inflight[0] = self._inflight[1]
-            self._inflight[1] = np.asarray([action[0], action[1]], dtype=np.float32)
-        self.send_control(action[0], action[1])
+            self._inflight[1] = inflight_action
+        self.send_control(steer, throttle)
 
     def observe(self) -> Tuple[np.ndarray, float, bool, Dict[str, Any]]:
         strict_stale = self.raise_on_stale or "observe_timeout" in self.conf
@@ -702,24 +800,40 @@ class DonkeyUnitySimHandler(IMesgHandler):
         """奖励 v2:滑动窗(默认 10s)内遥测 pos 累计位移 < no_progress_dist(默认 1m)
         即终止——杀停车漏洞(crash_penalty 只罚死不罚不动时,弱策略停车最优)。
         窗内位移=相邻遥测 pos 欧氏距离分段累加,同步/异步通用。"""
-        now = time.time()
+        now = time.monotonic()
         pos = (self.x, self.y, self.z)
-        if self._np_last_pos is not None:
-            import math as _m
-
-            self._np_window.append((now, _m.dist(pos, self._np_last_pos)))
-        self._np_last_pos = pos
-        self._np_window = [(t, s) for t, s in self._np_window if t >= now - self.no_progress_timeout]
-        if not self._np_window:
+        if self._np_last_pos is None:
+            self._np_last_pos = pos
+            self._np_window = [(now, 0.0)]
             return False
+
+        # A clock reset must not leave samples from the future in the window.
+        if self._np_window and now < self._np_window[-1][0]:
+            self._np_last_pos = pos
+            self._np_window = [(now, 0.0)]
+            return False
+
+        previous_distance = self._np_window[-1][1] if self._np_window else 0.0
+        total_distance = previous_distance + math.dist(pos, self._np_last_pos)
+        self._np_window.append((now, total_distance))
+        self._np_last_pos = pos
         span = now - self._np_window[0][0]
-        dist = sum(s for _, s in self._np_window)
+        dist = total_distance - self._np_window[0][1]
+        # Measure before pruning so a sparse sample still spans the elapsed
+        # stationary gap instead of discarding the window's starting anchor.
         # 窗满判定留 0.25s 容差:修剪用 t >= now-timeout,最老帧比 now-timeout 新
         # 最多一个步长,span 永远差一步到不了 timeout(2026-10-20 探针实测定案)
         if span >= self.no_progress_timeout - 0.25 and dist < self.no_progress_dist:
             logger.debug(f"game over: no progress {dist:.2f}m in {span:.1f}s")
             self.over = True
             return True
+
+        cutoff = now - self.no_progress_timeout
+        self._np_window = [(t, d) for t, d in self._np_window if t >= cutoff]
+        if not self._np_window:
+            # Start the next window at the current cumulative total, without
+            # carrying movement from before the window into the new one.
+            self._np_window = [(now, total_distance)]
         return False
 
     def is_game_over(self) -> bool:
@@ -761,76 +875,124 @@ class DonkeyUnitySimHandler(IMesgHandler):
 
     # ------ Socket interface ----------- #
 
+    def _decode_telemetry_image(
+        self, encoded: Any, field: str, expected_size: Optional[Tuple[int, int, int]] = None
+    ) -> Optional[np.ndarray]:
+        if expected_size is None:
+            expected_size = self.camera_img_size
+        try:
+            if not isinstance(encoded, (str, bytes)):
+                raise TypeError("image payload must be base64 text")
+            image = _decode_jpeg_to_rgb(base64.b64decode(encoded, validate=True))
+        except Exception:
+            logger.warning("discarding invalid %s in telemetry", field, exc_info=True)
+            return None
+        if image is None:
+            return None
+        if not isinstance(image, np.ndarray) or image.shape != expected_size or image.dtype != np.uint8:
+            logger.warning(
+                "discarding incompatible %s in telemetry: shape=%r dtype=%r expected=%r uint8",
+                field,
+                getattr(image, "shape", None),
+                getattr(image, "dtype", None),
+                expected_size,
+            )
+            return None
+        return image
+
+    @staticmethod
+    def _finite_telemetry_number(field: str, value: Any) -> Any:
+        if isinstance(value, (bool, np.bool_)) or not isinstance(value, Real):
+            raise ValueError(f"{field} must be a finite number")
+        try:
+            finite = math.isfinite(value)
+        except (TypeError, ValueError, OverflowError):
+            finite = False
+        if not finite:
+            raise ValueError(f"{field} must be a finite number")
+        return value
+
+    def _validated_telemetry_updates(self, message: Dict[str, Any]) -> Dict[str, Any]:
+        updates = {}
+        for key, attr in self.NUMERIC_TELEMETRY_FIELDS:
+            if key in message:
+                updates[attr] = self._finite_telemetry_number(key, message[key])
+
+        if "flipped" in message:
+            if not isinstance(message["flipped"], (bool, np.bool_)):
+                raise ValueError("flipped must be a boolean")
+            updates["flipped"] = bool(message["flipped"])
+
+        # Derive from staged values so overflow or invalid orientation rejects
+        # the complete frame before any live state is changed.
+        pitch = float(updates.get("pitch", self.pitch))
+        yaw = float(updates.get("yaw", self.yaw))
+        roll = float(updates.get("roll", self.roll))
+        vel_x = float(updates.get("vel_x", self.vel_x))
+        vel_y = float(updates.get("vel_y", self.vel_y))
+        vel_z = float(updates.get("vel_z", self.vel_z))
+        with np.errstate(over="ignore", invalid="ignore"):
+            e = [pitch * np.pi / 180.0, yaw * np.pi / 180.0, roll * np.pi / 180.0]
+            q = euler_to_quat(e)
+            forward = rotate_vec(q, [0.0, 0.0, 1.0])
+            forward_vel = forward[0] * vel_x + forward[1] * vel_y + forward[2] * vel_z
+        if not math.isfinite(forward_vel):
+            raise ValueError("derived forward velocity must be finite")
+        updates["forward_vel"] = float(forward_vel)
+        return updates
+
+    def _validated_lidar(self, lidar_info: Any) -> np.ndarray:
+        if lidar_info is not None:
+            if not isinstance(lidar_info, list):
+                raise ValueError("lidar must be a list or null")
+            for point in lidar_info:
+                if not isinstance(point, dict):
+                    raise ValueError("lidar points must be objects")
+                for key in ("rx", "ry", "d"):
+                    self._finite_telemetry_number(f"lidar.{key}", point[key])
+        points = self.process_lidar_packet(lidar_info)
+        if not np.issubdtype(points.dtype, np.number) or not np.isfinite(points).all():
+            raise ValueError("lidar distances must be finite numbers")
+        return points
+
     def on_telemetry(self, message: Dict[str, Any]) -> None:
-        # img_enc="none" 时模拟器省略 image 键，仅解码存在的图像。
+        # Decode and validate everything before mutating state. A malformed
+        # image or numeric field rejects the whole frame, retaining the last
+        # valid observation and leaving the socket reader alive.
+        image = None
         if "image" in message:
-            self.image_array = _decode_jpeg_to_rgb(base64.b64decode(message["image"]))
+            image = self._decode_telemetry_image(message["image"], "image")
+            if image is None:
+                return
+
+        image_b = None
+        image_b_key = "imageb" if "imageb" in message else "image_b"
+        if image_b_key in message:
+            image_b = self._decode_telemetry_image(message[image_b_key], image_b_key, self.camera_img_size_b)
+            if image_b is None:
+                return
+
+        try:
+            updates = self._validated_telemetry_updates(message)
+            lidar = self._validated_lidar(message["lidar"]) if "lidar" in message else None
+        except (KeyError, TypeError, ValueError, OverflowError, ZeroDivisionError) as exc:
+            logger.warning("discarding invalid telemetry: %s", exc)
+            return
+
+        if image is not None:
+            self.image_array = image
+        if image_b is not None:
+            self.image_array_b = image_b
 
         # 记录真实遥测到达时间；reset() 不得伪造该时间。
         self.last_telemetry_ts = time.time()
         self.time_received = self.last_telemetry_ts
         self.steps_since_reset += 1
 
-        if "image_b" in message:
-            img_string_b = message["image_b"]
-            self.image_array_b = _decode_jpeg_to_rgb(base64.b64decode(img_string_b))
-
-        # 遥测是外部输入:模拟器/转发层可能只带整组字段的一部分(或旧版协议
-        # 缺某个分量)。整组 unpack 会在接收线程里抛 KeyError,被 SDClient
-        # 当成连接断开,整局直接废掉。逐字段容错,缺失分量保留上一帧值。
-        for key, attr in (("pos_x", "x"), ("pos_y", "y"), ("pos_z", "z")):
-            if key in message:
-                setattr(self, attr, message[key])
-
-        if "speed" in message:
-            self.speed = message["speed"]
-
-        for key, attr in (("gyro_x", "gyro_x"), ("gyro_y", "gyro_y"), ("gyro_z", "gyro_z")):
-            if key in message:
-                setattr(self, attr, message[key])
-        for key, attr in (("accel_x", "accel_x"), ("accel_y", "accel_y"), ("accel_z", "accel_z")):
-            if key in message:
-                setattr(self, attr, message[key])
-        for key, attr in (("vel_x", "vel_x"), ("vel_y", "vel_y"), ("vel_z", "vel_z")):
-            if key in message:
-                setattr(self, attr, message[key])
-
-        for key, attr in (("roll", "roll"), ("pitch", "pitch"), ("yaw", "yaw")):
-            if key in message:
-                setattr(self, attr, message[key])
-
-        # Derive forward velocity only after this frame's velocity and
-        # orientation have been applied; partial telemetry retains the prior
-        # values for fields omitted from the current message.
-        e = [self.pitch * np.pi / 180.0, self.yaw * np.pi / 180.0, self.roll * np.pi / 180.0]
-        q = euler_to_quat(e)
-        forward = rotate_vec(q, [0.0, 0.0, 1.0])
-        self.forward_vel = forward[0] * self.vel_x + forward[1] * self.vel_y + forward[2] * self.vel_z
-
-        # Cross track error not always present.
-        # Will be missing if path is not setup in the given scene.
-        # It should be setup in the 4 scenes available now.
-        if "cte" in message:
-            self.cte = message["cte"]
-
-        # sdsandbox 新遥测字段(RL):始终存在,仍按存在性守卫兼容旧模拟器
-        if "collision_impulse" in message:
-            self.collision_impulse = message["collision_impulse"]
-        if "flipped" in message:
-            self.flipped = message["flipped"]
-        if "stuck_time" in message:
-            self.stuck_time = message["stuck_time"]
-        if "lap" in message:
-            self.lap = message["lap"]
-        if "frame_id" in message:
-            self.frame_id = message["frame_id"]
-        if "activeNode" in message:
-            self.active_node = message["activeNode"]
-        if "totalNodes" in message:
-            self.total_nodes = message["totalNodes"]
-
+        for attr, value in updates.items():
+            setattr(self, attr, value)
         if "lidar" in message:
-            self.lidar = self.process_lidar_packet(message["lidar"])
+            self.lidar = lidar
 
         # don't update hit once session over
         if self.over:
@@ -948,16 +1110,15 @@ class DonkeyUnitySimHandler(IMesgHandler):
         # lateral_offset 带符号随机化(±均匀):固定单侧偏移会训出"只会向右回正"的
         # 偏科策略,held-out 评测暴露横向恢复弱、全部以越界收场(2026-10-18 基线:
         # 5 局 crash_rate 1.0,全为 |cte|≈2.6 越界)。seed 决定符号与幅度,可复现。
+        if seed is not None:
+            self._spawn_rng.seed(seed)
         msg = {"msg_type": "reset_car"}
         if self.spawn_cfg:
             for key, val in self.spawn_cfg.items():
                 msg[key] = val
             lat = self.spawn_cfg.get("lateral_offset")
-            if lat and seed is not None:
-                import random as _rnd
-
-                rng = _rnd.Random((seed, "lat"))
-                msg["lateral_offset"] = round(rng.uniform(-lat, lat), 3)
+            if lat:
+                msg["lateral_offset"] = round(self._spawn_rng.uniform(-lat, lat), 3)
         if seed is not None:
             msg["seed"] = seed
         self.queue_message(msg)
@@ -1075,6 +1236,24 @@ class DonkeyUnitySimHandler(IMesgHandler):
         self.blocking_send(msg)
         time.sleep(0.1)
 
+    @staticmethod
+    def _validate_lidar_geometry(deg_per_sweep_inc: float, max_range: float, num_sweeps_levels: int) -> None:
+        for name, value in (("deg_per_sweep_inc", deg_per_sweep_inc), ("max_range", max_range)):
+            if isinstance(value, (bool, np.bool_)) or not isinstance(value, Real):
+                raise ValueError(f"lidar {name} must be a finite positive number")  # noqa: TRY004
+            try:
+                valid = math.isfinite(value) and value > 0
+            except (TypeError, ValueError, OverflowError):
+                valid = False
+            if not valid:
+                raise ValueError(f"lidar {name} must be a finite positive number")
+        if (
+            isinstance(num_sweeps_levels, (bool, np.bool_))
+            or not isinstance(num_sweeps_levels, Integral)
+            or num_sweeps_levels <= 0
+        ):
+            raise ValueError("lidar num_sweeps_levels must be a positive integer")
+
     def send_lidar_config(
         self,
         deg_per_sweep_inc: float = 2.0,
@@ -1110,6 +1289,7 @@ class DonkeyUnitySimHandler(IMesgHandler):
         "maxRange" : "50.0", "noise" : "0.4",
         "offset_x" : "0.0", "offset_y" : "0.5", "offset_z" : "0.5", "rot_x" : "0.0" }'
         """
+        self._validate_lidar_geometry(deg_per_sweep_inc, max_range, num_sweeps_levels)
         msg = {
             "msg_type": "lidar_config",
             "degPerSweepInc": str(deg_per_sweep_inc),

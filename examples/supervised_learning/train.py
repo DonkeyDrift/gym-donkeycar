@@ -4,8 +4,6 @@ Train your neural network
 Author: Tawn Kramer
 """
 
-from __future__ import print_function
-
 import argparse
 import fnmatch
 import json
@@ -71,6 +69,29 @@ def load_json(filename):
     return data
 
 
+def load_sample(fullpath):
+    frame_number = os.path.basename(fullpath).split("_")[0]
+    json_filename = os.path.join(os.path.dirname(fullpath), "record_" + frame_number + ".json")
+    data = load_json(json_filename)
+    steering = float(data["user/angle"])
+    throttle = float(data["user/throttle"]) / conf.throttle_out_scale
+
+    if not np.isfinite(steering) or not np.isfinite(throttle):
+        raise ValueError("non-finite control value")
+
+    if conf.num_outputs == 2:
+        controls = [steering, throttle]
+    elif conf.num_outputs == 1:
+        controls = [steering]
+    else:
+        raise ValueError("expected 1 or 2 outputs")
+
+    with Image.open(fullpath) as image:
+        image = np.array(image, dtype=np.float32)
+
+    return image, controls
+
+
 def generator(samples, batch_size=32, perc_to_augment=0.5):
     """
     Rather than keep all data in memory, we will make a function that keeps
@@ -84,54 +105,46 @@ def generator(samples, batch_size=32, perc_to_augment=0.5):
     We flip each image horizontally and supply it as a another sample with the steering
     negated.
     """
-    num_samples = len(samples)
+    if batch_size <= 0:
+        raise ValueError("batch_size must be positive")
+    if not samples:
+        raise ValueError("no samples available")
 
+    image_shape = None
     while 1:  # Loop forever so the generator never terminates
         samples = shuffle(samples)
-        # divide batch_size in half, because we double each output by flipping image.
-        for offset in range(0, num_samples, batch_size):
-            batch_samples = samples[offset : offset + batch_size]
+        images = []
+        controls = []
+        valid_samples = 0
 
-            images = []
-            controls = []
-            for fullpath in batch_samples:
-                try:
-                    frame_number = os.path.basename(fullpath).split("_")[0]
-                    json_filename = os.path.join(os.path.dirname(fullpath), "record_" + frame_number + ".json")
-                    data = load_json(json_filename)
-                    steering = float(data["user/angle"])
-                    throttle = float(data["user/throttle"]) / conf.throttle_out_scale
+        for fullpath in samples:
+            try:
+                image, control = load_sample(fullpath)
+            except Exception as e:  # noqa: BLE001 - any unreadable record must be skipped
+                print(e)
+                print("we threw an exception on:", fullpath)
+                continue
 
-                    try:
-                        image = Image.open(fullpath)
-                    except:  # noqa: E722, B001
-                        image = None
+            if image_shape is None:
+                image_shape = image.shape
+            elif image.shape != image_shape:
+                print("skipping image with incompatible shape:", fullpath, image.shape)
+                continue
 
-                    if image is None:
-                        print("failed to open", fullpath)
-                        continue
+            images.append(image)
+            controls.append(control)
+            valid_samples += 1
 
-                    # PIL Image as a numpy array
-                    image = np.array(image, dtype=np.float32)
+            if len(images) == batch_size:
+                yield np.asarray(images), np.asarray(controls)
+                images = []
+                controls = []
 
-                    images.append(image)
+        if valid_samples == 0:
+            raise ValueError("no valid samples found; check image files and record sidecars")
 
-                    if conf.num_outputs == 2:
-                        controls.append([steering, throttle])
-                    elif conf.num_outputs == 1:
-                        controls.append([steering])
-                    else:
-                        print("expected 1 or 2 ouputs")
-
-                except Exception as e:
-                    print(e)
-                    print("we threw an exception on:", fullpath)
-                    yield [], []
-
-            # final np array to submit to training
-            X_train = np.array(images)
-            y_train = np.array(controls)
-            yield X_train, y_train
+        if images:
+            yield np.asarray(images), np.asarray(controls)
 
 
 def get_files(filemask):
@@ -171,11 +184,11 @@ def make_generators(inputs, limit=None, batch_size=32, aug_perc=0.0):
 
     # get the image/steering pairs from the csv files
     lines = get_files(inputs)
-    print("found %d files" % len(lines))
+    print(f"found {len(lines)} files")
 
     if limit is not None:
         lines = lines[:limit]
-        print("limiting to %d files" % len(lines))
+        print(f"limiting to {len(lines)} files")
 
     train_samples, validation_samples = train_test_split(lines, test_perc=0.2)
 
@@ -218,8 +231,11 @@ def go(model_name, epochs=50, inputs="./log/*.jpg", limit=None):
         print("no training data found")
         return
 
-    steps_per_epoch = n_train // batch_size
-    validation_steps = n_val // batch_size
+    if n_val == 0:
+        raise ValueError("no validation data found; cannot fit the model")
+
+    steps_per_epoch = max(1, n_train // batch_size)
+    validation_steps = max(1, n_val // batch_size)
 
     print("steps_per_epoch", steps_per_epoch, "validation_steps", validation_steps)
 
