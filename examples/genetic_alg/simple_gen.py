@@ -23,7 +23,7 @@ with warnings.catch_warnings():
     warnings.filterwarnings("ignore", category=FutureWarning)
     import tensorflow as tf
 
-tf.logging.set_verbosity(tf.logging.ERROR)
+tf.get_logger().setLevel("ERROR")
 
 
 class IAgent:
@@ -38,6 +38,9 @@ class IAgent:
 
     def make_new(self, parent1, parent2):
         return IAgent()
+
+    def mutate(self):
+        pass
 
 
 class GeneticAlg:
@@ -64,16 +67,16 @@ class GeneticAlg:
             d = time.time() - s
             # Time per iteration getting worse?!
             print("finish epoch", iIter)
-            print("Iter %d eval time: %f total time: %f" % (iIter, e, d))
+            print(f"Iter {iIter} eval time: {e:f} total time: {d:f}")
 
     def on_agents_finished(self):
         pass
 
     def evaluate_agents(self):
+        # Agents can share one simulator endpoint, so finish each evaluation
+        # before starting the next agent.
         for agent in self.population:
             agent.begin()
-
-        for agent in self.population:
             agent.wait()
 
         self.sort_agents()
@@ -150,9 +153,7 @@ class NNAgent(IAgent):
 
     def make_new(self, parent1, parent2):
         new_model = self.breed(parent1, parent2)
-        agent = NNAgent(new_model, self.conf)
-        agent.mutate()
-        return agent
+        return self.__class__(new_model, self.conf)
 
 
 class KerasNNAgent(NNAgent):
@@ -213,7 +214,7 @@ class KerasNNAgent(NNAgent):
         res = w1.copy()
         if type(w1) is list:
             half = round(len(w1) / 2)
-            res[half:-1] = w2[half:-1]
+            res[half:] = w2[half:]
         else:
             l_indices = np.tril_indices_from(w2)
             res[l_indices] = w2[l_indices]
@@ -237,9 +238,7 @@ class KerasNNImageAgent(KerasNNAgent):
 
     def make_new(self, parent1, parent2):
         new_model = self.breed(parent1, parent2)
-        agent = KerasNNImageAgent(new_model, self.conf)
-        agent.mutate()
-        return agent
+        return KerasNNImageAgent(new_model, self.conf)
 
 
 def test_image_agent(model_filename, record_filename, num_agents, num_iter):
@@ -278,7 +277,7 @@ def test_image_agent(model_filename, record_filename, num_agents, num_iter):
         population.append(agent)
 
     # Some initial state
-    print("target: steering: %f throttle: %f" % (target[0][0][0], target[1][0][0]))
+    print(f"target: steering: {target[0][0][0]:f} throttle: {target[1][0][0]:f}")
     agent = population[0]
     agent.begin()
     print("initial score:", agent.score)

@@ -5,6 +5,9 @@ include LICENSE
 include gym_donkeycar/version.txt
 
 recursive-include tests *
+recursive-include examples *
+include gym_donkeycar/test/client.test.py
+recursive-include gym_donkeycar/test *.rst
 recursive-exclude * __pycache__
 recursive-exclude * *.py[co]
 

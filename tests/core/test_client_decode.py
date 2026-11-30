@@ -32,7 +32,10 @@ class _ChunkedSocket:
 
     def recv(self, size):
         if self.chunks:
-            return self.chunks.pop(0)
+            chunk = self.chunks.pop(0)
+            if isinstance(chunk, Exception):
+                raise chunk
+            return chunk
         return b""
 
     def sendall(self, data):
@@ -167,6 +170,45 @@ def test_malformed_frame_does_not_block_next_frame(monkeypatch):
     client, received = _receive_frames(monkeypatch, [b'{bad}\n{"msg_type":"ping"}\n'], 1)
     assert received == [{"msg_type": "ping"}]
     assert client.aborted is False
+
+
+def test_unterminated_malformed_record_resynchronizes_at_newline(monkeypatch):
+    client, received = _receive_frames(
+        monkeypatch,
+        [b'{"msg_type":"broken",\n{"msg_type":"pong"}\n'],
+        1,
+    )
+    assert received == [{"msg_type": "pong"}]
+    assert client.aborted is False
+
+
+@pytest.mark.parametrize("constant", ["NaN", "Infinity", "-Infinity"])
+def test_nonstandard_json_constants_are_rejected(monkeypatch, constant):
+    frame = ('{"msg_type":"telemetry","speed":%s}\n{"msg_type":"pong"}\n' % constant).encode()
+    client, received = _receive_frames(monkeypatch, [frame], 1)
+    assert received == [{"msg_type": "pong"}]
+    assert client.aborted is False
+
+
+def test_large_frame_can_arrive_one_byte_at_a_time(monkeypatch):
+    text = "x" * 8192
+    frame = json.dumps({"msg_type": "note", "text": text}).encode("utf-8")
+    client, received = _receive_frames(monkeypatch, [frame[index : index + 1] for index in range(len(frame))], 1)
+    assert received == [{"msg_type": "note", "text": text}]
+    assert client.aborted is False
+
+
+def test_recv_would_block_retries_next_frame(monkeypatch):
+    client, received = _receive_frames(monkeypatch, [BlockingIOError("would block"), b'{"msg_type":"ping"}\n'], 1)
+    assert received == [{"msg_type": "ping"}]
+    assert client.aborted is False
+
+
+def test_eof_closes_socket(monkeypatch):
+    client, received = _receive_frames(monkeypatch, [b""], 1)
+    assert received == [{"msg_type": "aborted"}]
+    assert client.aborted is True
+    assert client.s.closed is True
 
 
 def test_unterminated_frame_is_bounded(monkeypatch):

@@ -106,10 +106,10 @@ class DonkeySimMsgHandler(IMesgHandler):
         res = []
         for iO, output in enumerate(outputs):
             if len(output.shape) == 2:
-                # The supervised model emits one (batch, 2) tensor containing
-                # continuous steering and throttle values. Categorical models
+                # Continuous supervised models emit either one steering value
+                # or a (batch, 2) steering/throttle tensor. Categorical models
                 # retain the separate per-output bin layout below.
-                if iO == self.STEERING and output.shape[1] == 2:
+                if iO == self.STEERING and output.shape[1] in (1, 2):
                     res.extend(float(value) for value in output[0])
                 elif iO == self.STEERING:
                     steering_angle = linear_unbin(output)

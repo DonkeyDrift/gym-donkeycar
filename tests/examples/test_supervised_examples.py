@@ -1,6 +1,7 @@
 """Focused regression tests for the supervised-learning examples."""
 
 import importlib.util
+import json
 import shlex
 import sys
 import types
@@ -9,6 +10,7 @@ from types import SimpleNamespace
 
 import numpy as np
 import pytest
+from PIL import Image
 
 ROOT = Path(__file__).resolve().parents[2]
 SUPERVISED = ROOT / "examples" / "supervised_learning"
@@ -121,6 +123,16 @@ def test_parse_outputs_accepts_continuous_two_output_tensor(evaluate):
     assert parsed == [[0.25, 0.4]]
 
 
+def test_parse_outputs_accepts_single_continuous_steering_output(evaluate):
+    handler = evaluate.DonkeySimMsgHandler(None, 0.0)
+    parsed = []
+    handler.on_parsed_outputs = parsed.append
+
+    handler.parse_outputs([np.array([[0.375]], dtype=np.float64)])
+
+    assert parsed == [[0.375]]
+
+
 def test_parse_outputs_preserves_categorical_layout(evaluate, monkeypatch):
     calls = []
 
@@ -177,6 +189,109 @@ def test_train_uses_keras3_fit_with_generator_arguments(train, monkeypatch):
     assert kwargs["epochs"] == 3
     assert kwargs["verbose"] == 1
     assert len(kwargs["callbacks"]) == 2
+
+
+def test_train_uses_one_step_for_subbatch_datasets(train, monkeypatch):
+    class FakeModel:
+        def __init__(self):
+            self.calls = []
+
+        def fit(self, generator, **kwargs):
+            self.calls.append(kwargs)
+            return SimpleNamespace(history={})
+
+    model = FakeModel()
+    monkeypatch.setattr(train.models, "get_nvidia_model", lambda num_outputs: model)
+    monkeypatch.setattr(train, "make_generators", lambda *args, **kwargs: (object(), object(), 3, 2))
+    monkeypatch.setattr(train, "do_plot", False)
+
+    train.go("model.h5", epochs=1, inputs="./log/*.jpg")
+
+    assert model.calls[0]["steps_per_epoch"] == 1
+    assert model.calls[0]["validation_steps"] == 1
+
+
+def test_train_rejects_empty_validation_split_before_fit(train, monkeypatch):
+    class FakeModel:
+        def fit(self, generator, **kwargs):
+            raise AssertionError("fit must not run without validation samples")
+
+    monkeypatch.setattr(train.models, "get_nvidia_model", lambda num_outputs: FakeModel())
+    monkeypatch.setattr(train, "make_generators", lambda *args, **kwargs: (object(), object(), 3, 0))
+
+    with pytest.raises(ValueError, match="no validation data"):
+        train.go("model.h5", epochs=1, inputs="./log/*.jpg")
+
+
+def test_generator_skips_bad_records_retries_them_and_keeps_batch_shapes(train, monkeypatch, tmp_path):
+    def write_image(frame, shape=(4, 5, 3)):
+        path = tmp_path / f"{frame}_camera.jpg"
+        Image.fromarray(np.full(shape, frame, dtype=np.uint8)).save(path)
+        return str(path)
+
+    def write_record(frame, steering, throttle):
+        (tmp_path / f"record_{frame}.json").write_text(json.dumps({"user/angle": steering, "user/throttle": throttle}))
+
+    first = write_image(0)
+    missing = write_image(1)
+    write_record(0, 0.25, 0.2)
+    malformed = write_image(3)
+    (tmp_path / "record_3.json").write_text("{not json")
+    second = write_image(2)
+    write_record(2, -0.5, 0.4)
+    incompatible = write_image(4, shape=(2, 2, 3))
+    write_record(4, 0.9, 0.8)
+
+    samples = [first, missing, malformed, second, incompatible]
+    monkeypatch.setattr(train, "shuffle", lambda values: list(values))
+    batches = train.generator(samples.copy(), batch_size=3)
+
+    X_train, y_train = next(batches)
+    assert X_train.shape == (2, 4, 5, 3)
+    assert y_train.shape == (2, 2)
+    assert set(y_train[:, 0]) == {0.25, -0.5}
+
+    write_record(1, 0.75, 0.3)
+    X_train, y_train = next(batches)
+    assert X_train.shape == (3, 4, 5, 3)
+    assert y_train.shape == (3, 2)
+    assert 0.75 in y_train[:, 0]
+
+
+def test_generator_keeps_reference_shape_across_single_item_batches(train, monkeypatch, tmp_path):
+    samples = []
+    for frame, shape, steering in (
+        (0, (4, 5, 3), 0.25),
+        (1, (2, 2, 3), 0.9),
+        (2, (4, 5, 3), -0.5),
+        (3, (3, 3, 3), 0.8),
+        (4, (4, 5, 3), 0.75),
+    ):
+        image_path = tmp_path / f"{frame}_camera.jpg"
+        Image.fromarray(np.full(shape, frame, dtype=np.uint8)).save(image_path)
+        (tmp_path / f"record_{frame}.json").write_text(json.dumps({"user/angle": steering, "user/throttle": 0.2}))
+        samples.append(str(image_path))
+
+    monkeypatch.setattr(train, "shuffle", lambda values: list(values))
+    batches = train.generator(samples, batch_size=1)
+
+    for expected_steering in (0.25, -0.5, 0.75):
+        images, controls = next(batches)
+        assert images.shape == (1, 4, 5, 3)
+        assert controls.shape == (1, 2)
+        assert controls[0, 0] == expected_steering
+
+
+def test_generator_raises_instead_of_spinning_when_all_records_are_bad(train, tmp_path):
+    missing = str(tmp_path / "1_camera.jpg")
+    malformed = str(tmp_path / "2_camera.jpg")
+    Image.fromarray(np.zeros((4, 5, 3), dtype=np.uint8)).save(malformed)
+    (tmp_path / "record_2.json").write_text("{}")
+
+    batches = train.generator([missing, malformed], batch_size=2)
+
+    with pytest.raises(ValueError, match="no valid samples"):
+        next(batches)
 
 
 def test_documented_inputs_glob_stays_one_argument(train):

@@ -67,9 +67,20 @@ class FakeUpdater:
 
     def stage_update(self, release=None):
         self.calls.append(("stage_update",))
+        return {
+            "tag": self.latest_info.tag,
+            "safe_tag": self.latest_info.tag,
+            "staging_dir": os.path.join(self.root or ".", ".staging-" + self.latest_info.tag),
+            "executable": os.path.join(self.root or ".", ".staging-" + self.latest_info.tag, "donkey_sim"),
+            "asset_name": self.latest_info.asset_name,
+            "asset_sha256": "sha256:" + "0" * 64,
+            "asset_size": self.latest_info.asset_size,
+            "staged_at": "2026-01-01T00:00:00+00:00",
+        }
 
-    def apply_staged_update(self, pid=None, timeout=None):
+    def apply_staged_update(self, pid=None, timeout=None, expected_staged=None):
         self.calls.append(("apply_staged_update", pid))
+        self.expected_staged = expected_staged
         self.installed = self.latest_info.tag
         return SimpleNamespace(tag=self.latest_info.tag)
 
@@ -141,7 +152,7 @@ def spawn_recorder(monkeypatch):
 
     def fake_spawn(exe, host, port, headless):
         calls.append((exe, host, port, headless))
-        return SimpleNamespace(pid=12345)
+        return SimpleNamespace(pid=12345, poll=lambda: None)
 
     monkeypatch.setattr(simulator_update, "_spawn_managed", fake_spawn)
     return calls
@@ -313,8 +324,20 @@ def test_update_default_stages_and_applies(fake_updater, capsys):
     assert rc == 0
     updater = FakeUpdater.instances[-1]
     assert updater.calls.index(("stage_update",)) < updater.calls.index(("apply_staged_update", None))
+    assert updater.expected_staged["tag"] == "25.11.01"
     out = capsys.readouterr().out
     assert "Installed version 25.11.01" in out
+
+
+def test_apply_after_exit_passes_staged_identity_to_apply(fake_updater, monkeypatch):
+    monkeypatch.setattr(simulator_update, "wait_for_pid", lambda pid, timeout=None: True)
+
+    rc = simulator_update.main(["update", "--apply-after-exit", "--pid", "123"])
+
+    assert rc == 0
+    updater = FakeUpdater.instances[-1]
+    assert updater.expected_staged["tag"] == "25.11.01"
+    assert ("apply_staged_update", 123) in updater.calls
 
 
 def test_update_skips_download_when_already_up_to_date(monkeypatch, capsys):
@@ -443,6 +466,24 @@ def test_launch_spawns_managed_executable_with_defaults(managed_exe, spawn_recor
     assert "pid 12345" in capsys.readouterr().out
 
 
+@pytest.mark.parametrize("argv", [["launch"], ["update", "--restart"]])
+def test_launch_and_restart_reject_immediate_child_exit(fake_updater, managed_exe, monkeypatch, capsys, argv):
+    monkeypatch.setattr(simulator_update, "resolve_managed_executable", lambda root: managed_exe)
+    monkeypatch.setattr(
+        simulator_update,
+        "_spawn_managed",
+        lambda *args: SimpleNamespace(pid=12345, poll=lambda: 7),
+    )
+
+    rc = simulator_update.main(argv)
+
+    assert rc == 2
+    captured = capsys.readouterr()
+    assert "exited immediately" in captured.err
+    assert "exit code 7" in captured.err
+    assert "Started managed simulator" not in captured.out
+
+
 def test_launch_honors_host_port_headless(managed_exe, spawn_recorder, monkeypatch):
     monkeypatch.setattr(simulator_update, "resolve_managed_executable", lambda root: managed_exe)
     rc = simulator_update.main(["launch", "--host", "127.0.0.1", "--port", "9999", "--headless"])
@@ -484,6 +525,32 @@ def test_version_conflicts_with_apply_after_exit(fake_updater):
     rc = simulator_update.main(["update", "--version", "25.10.06", "--apply-after-exit", "--pid", "123"])
     assert rc == 2
     assert FakeUpdater.instances == []
+
+
+@pytest.mark.parametrize(
+    "extra",
+    [
+        ["--version", ""],
+        ["--version", "   "],
+        ["--version", "25.10.06", "--pid", "123"],
+        ["--version", "25.10.06", "--pid", "0"],
+        ["--version", "25.10.06", "--restart"],
+        ["--version", "25.10.06", "--apply-after-exit", "--pid", "123"],
+    ],
+)
+def test_update_rejects_empty_version_and_ignored_safety_combinations(fake_updater, extra, capsys):
+    rc = simulator_update.main(["update"] + extra)
+    assert rc == 2
+    assert FakeUpdater.instances == []
+    assert "--version" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("pid", ["0", "-1"])
+def test_update_rejects_non_positive_pid_before_updater_construction(fake_updater, pid, capsys):
+    rc = simulator_update.main(["update", "--apply-after-exit", "--pid", pid])
+    assert rc == 2
+    assert FakeUpdater.instances == []
+    assert "--pid" in capsys.readouterr().err
 
 
 def test_global_options_are_forwarded_to_updater(fake_updater, tmp_path):

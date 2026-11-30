@@ -111,6 +111,8 @@ class DonkeyEnv(gym.Env):
         frame_skip = conf["frame_skip"]
         if isinstance(frame_skip, bool) or not isinstance(frame_skip, Integral) or frame_skip <= 0:
             raise ValueError("frame_skip must be a positive integer")
+        if conf["state_obs"] and render_mode == "rgb_array":
+            raise ValueError("state_obs=True cannot be combined with render_mode='rgb_array'")
 
         # set logging level
         logging.basicConfig(level=conf["log_level"])
@@ -320,6 +322,8 @@ class DonkeyEnv(gym.Env):
         for _ in range(self.frame_skip):
             self.viewer.take_action(action)
             observation, reward, done, info = self.viewer.observe()
+            if done:
+                break
         # Gymnasium step returns (observation, reward, terminated, truncated, info)
         # 'done' from the simulator represents termination (collision, out of bounds)
         # truncated is always False as this env doesn't implement time-based truncation
@@ -339,12 +343,16 @@ class DonkeyEnv(gym.Env):
         if seed is not None:
             self.np_random = np.random.default_rng(seed)
 
-        # Activate hand brake, so the car does not move
-        self.viewer.handler.send_control(0, 0, 1.0)
-        time.sleep(0.1)
+        # In synchronous mode every control advances physics, so handbrake
+        # controls would add unwanted steps around the reset acknowledgement.
+        sync_mode = self.viewer.handler.sync_mode
+        if not sync_mode:
+            self.viewer.handler.send_control(0, 0, 1.0)
+            time.sleep(0.1)
         self.viewer.reset(seed=seed)
-        self.viewer.handler.send_control(0, 0, 1.0)
-        time.sleep(0.1)
+        if not sync_mode:
+            self.viewer.handler.send_control(0, 0, 1.0)
+            time.sleep(0.1)
         observation, reward, done, info = self.viewer.observe()
         # Gymnasium reset returns (observation, info)
         return observation, info

@@ -162,6 +162,9 @@ def _restart(args) -> int:
         proc = _spawn_managed(exe, args.host, args.port, args.headless)
     except Exception as exc:
         return _error(args, "failed to start the managed simulator: {}.".format(exc))
+    returncode = proc.poll()
+    if returncode is not None:
+        return _error(args, "managed simulator exited immediately with exit code {}.".format(returncode))
     _ok(args, "Started managed simulator (pid {}).".format(proc.pid))
     return 0
 
@@ -296,20 +299,36 @@ def _update_available(updater):
     return available, latest
 
 
-def _cmd_update(args) -> int:
+def _validate_update_args(args) -> Optional[int]:
+    version = getattr(args, "version", None)
+    if version is not None and not version.strip():
+        return _error(args, "--version requires a non-empty version.")
     if args.dry_run:
         for option in ("version", "apply_after_exit", "pid", "restart"):
-            if getattr(args, option):
+            value = getattr(args, option)
+            conflict = value is not None if option == "pid" else bool(value)
+            if conflict:
                 return _error(args, "--dry-run cannot be combined with --version, --pid, --apply-after-exit or --restart.")
-        return _run_dry_run(args)
-    if args.apply_after_exit and not args.pid:
+        return None
+    if version is not None and (args.pid is not None or args.apply_after_exit or args.restart):
+        return _error(args, "--version cannot be combined with --pid, --apply-after-exit or --restart.")
+    if args.pid is not None and args.pid <= 0:
+        return _error(args, "--pid must be a positive integer.")
+    if args.apply_after_exit and args.pid is None:
         return _error(args, "--apply-after-exit requires --pid.")
-    if args.apply_after_exit and args.version:
-        return _error(args, "--version cannot be combined with --apply-after-exit.")
-    if args.pid and args.restart and not args.apply_after_exit:
+    if args.pid is not None and args.restart and not args.apply_after_exit:
         return _error(args, "--restart with --pid requires --apply-after-exit.")
+    return None
+
+
+def _cmd_update(args) -> int:
+    validation_error = _validate_update_args(args)
+    if validation_error is not None:
+        return validation_error
+    if args.dry_run:
+        return _run_dry_run(args)
     updater = _make_updater(args)
-    if args.version:
+    if args.version is not None:
         try:
             print("Switching to version {}...".format(args.version))
             record = updater.use_version(args.version)
@@ -328,13 +347,13 @@ def _cmd_update(args) -> int:
                     return _error(args, "process {} did not exit; not restarting.".format(args.pid))
                 return _restart(args)
             print("Staging update...")
-            updater.stage_update(release=release)
+            staged = updater.stage_update(release=release)
         except Exception as exc:
             return _error(args, "update failed: {}.".format(exc), 3)
         _announce_wait(args.pid)
         try:
             print("Applying update...")
-            record = updater.apply_staged_update(pid=args.pid)
+            record = updater.apply_staged_update(pid=args.pid, expected_staged=staged)
         except Exception as exc:
             return _error(args, "update failed: {}.".format(exc))
         _ok(args, "Installed version {}.".format(_field(record, "tag", "version") or "latest"))
@@ -358,12 +377,12 @@ def _cmd_update(args) -> int:
                 print("Already up to date.")
                 return _restart(args) if args.restart else 0
             print("Updating to the latest version...")
-            updater.stage_update(release=release)
+            staged = updater.stage_update(release=release)
         except Exception as exc:
             return _error(args, "update failed: {}.".format(exc), 3)
         try:
             print("Applying update...")
-            record = updater.apply_staged_update()
+            record = updater.apply_staged_update(expected_staged=staged)
         except Exception as exc:
             return _error(args, "update failed: {}.".format(exc))
         _ok(args, "Installed version {}.".format(_field(record, "tag", "version") or "latest"))

@@ -12,6 +12,8 @@ wiped by the trailing `self.msg = None` and the control frame was lost.
 import threading
 import time
 
+import pytest
+
 from gym_donkeycar.core.client import SDClient
 from gym_donkeycar.core.sim_client import SimClient
 
@@ -23,6 +25,10 @@ def _bare_client():
     client._outgoing_lock = threading.Lock()
     client._write_lock = threading.Lock()
     client._write_buffer = bytearray()
+    client.do_process_msgs = False
+    client.aborted = False
+    client.s = None
+    client.th = None
     return client
 
 
@@ -191,6 +197,9 @@ def test_concurrent_send_now_calls_keep_frames_contiguous():
 
 
 class _ConnectSocket:
+    def __init__(self):
+        self.closed = False
+
     def settimeout(self, timeout):
         pass
 
@@ -207,10 +216,10 @@ class _ConnectSocket:
         pass
 
     def close(self):
-        pass
+        self.closed = True
 
     def fileno(self):
-        return 1
+        return -1 if self.closed else 1
 
 
 def test_sim_client_handler_connects_before_reader_starts(mocker):
@@ -251,3 +260,220 @@ def test_sim_client_handler_connects_before_reader_starts(mocker):
     assert events == ["handler_connected", "reader_started"]
     assert client.msg == '{"msg_type": "get_scene_names"}'
     client.close()
+    client.close()
+    client.__del__()
+    assert events.count("handler_closed") == 1
+
+
+class _AlwaysBlockSocket:
+    def __init__(self):
+        self.closed = False
+
+    def send(self, data):
+        raise BlockingIOError("would block")
+
+    def shutdown(self, how):
+        pass
+
+    def close(self):
+        self.closed = True
+
+
+def test_write_buffer_is_bounded_and_cleared(monkeypatch):
+    monkeypatch.setattr("gym_donkeycar.core.client.MAX_WRITE_BUFFER_SIZE", 16)
+    client = _bare_client()
+    client.s = _AlwaysBlockSocket()
+
+    client.send_now("a" * 8)
+    client.send_now("b" * 8)
+    assert len(client._write_buffer) == 16
+
+    try:
+        client.send_now("c")
+    except ConnectionError as exc:
+        assert "write buffer limit" in str(exc)
+    else:
+        raise AssertionError("expected write buffer overflow")
+
+    assert not client._write_buffer
+    client.stop()
+    assert not client._write_buffer
+
+
+class _BrokenSocket:
+    def send(self, data):
+        raise BrokenPipeError("closed")
+
+
+def test_terminal_send_failure_discards_unsent_bytes():
+    client = _bare_client()
+    client._write_buffer.extend(b"stale frame")
+
+    try:
+        client._flush_pending_writes(_BrokenSocket())
+    except BrokenPipeError:
+        pass
+    else:
+        raise AssertionError("expected BrokenPipeError")
+
+    assert not client._write_buffer
+
+
+class _FakeThread:
+    def __init__(self, target, args, daemon):
+        self.target = target
+        self.args = args
+        self.daemon = daemon
+
+    def start(self):
+        pass
+
+    def is_alive(self):
+        return True
+
+    def join(self, timeout=None):
+        pass
+
+
+def test_connect_rejects_duplicate_session(mocker):
+    socket_factory = mocker.patch("gym_donkeycar.core.client.socket.socket", return_value=_ConnectSocket())
+    mocker.patch("gym_donkeycar.core.client.Thread", _FakeThread)
+    client = SDClient("127.0.0.1", 9091)
+
+    try:
+        client.connect()
+    except RuntimeError as exc:
+        assert "already connected" in str(exc)
+    else:
+        raise AssertionError("expected duplicate connect to fail")
+
+    assert socket_factory.call_count == 1
+    client.stop()
+
+
+class _ReconnectSocket(_ConnectSocket):
+    def __init__(self, frame=None):
+        super().__init__()
+        self.frame = frame
+        self.sent = []
+
+    def recv(self, size):
+        if self.frame is None:
+            return b""
+        frame, self.frame = self.frame, None
+        return frame
+
+    def send(self, data):
+        self.sent.append(bytes(data))
+        if self.closed:
+            raise OSError("socket closed during send")
+        return len(data)
+
+
+@pytest.mark.parametrize("callback_raises", [False, True])
+def test_blocked_old_reader_cannot_consume_or_stop_reconnected_session(monkeypatch, callback_raises):
+    """A callback that outlives stop() must not act on the next connection's state."""
+    callback_entered = threading.Event()
+    release_callback = threading.Event()
+    new_select_entered = threading.Event()
+    release_new_select = threading.Event()
+    sockets = []
+
+    class BlockingClient(SDClient):
+        def __init__(self):
+            self.received = []
+            super().__init__("127.0.0.1", 9091, poll_socket_sleep_time=0.0)
+
+        def on_msg_recv(self, message):
+            self.received.append(message)
+            if message["msg_type"] == "telemetry":
+                callback_entered.set()
+                if not release_callback.wait(5.0):
+                    raise RuntimeError("timed out waiting to release callback")
+                if callback_raises:
+                    raise RuntimeError("stale callback failure")
+
+    def socket_factory(*args):
+        sock = _ReconnectSocket(b'{"msg_type":"telemetry"}' if not sockets else None)
+        sockets.append(sock)
+        return sock
+
+    def fake_select(inputs, outputs, except_inputs, timeout):
+        sock = inputs[0]
+        if sock is sockets[0]:
+            if sock.frame is not None:
+                return [sock], [sock], []
+            return [], [], []
+        new_select_entered.set()
+        release_new_select.wait(5.0)
+        return [], [sock], []
+
+    real_join = threading.Thread.join
+
+    def immediate_timeout_join(thread, timeout=None):
+        if timeout == 2.0:
+            return None
+        return real_join(thread, timeout)
+
+    monkeypatch.setattr("gym_donkeycar.core.client.socket.socket", socket_factory)
+    monkeypatch.setattr("gym_donkeycar.core.client.select.select", fake_select)
+    monkeypatch.setattr(threading.Thread, "join", immediate_timeout_join)
+    client = BlockingClient()
+    old_sock = sockets[0]
+    old_thread = client.th
+    try:
+        assert callback_entered.wait(2.0)
+        client.stop()
+        assert old_thread.is_alive(), "stop() must return while the callback remains blocked"
+
+        client.connect()
+        new_sock = sockets[1]
+        new_thread = client.th
+        assert new_select_entered.wait(2.0)
+        client.send("new-control")
+
+        release_callback.set()
+        real_join(old_thread, 2.0)
+        assert not old_thread.is_alive()
+        assert old_sock.sent == [], "stale reader consumed or wrote the new session's control frame"
+        assert client.received == [{"msg_type": "telemetry"}], "stale reader emitted an abort notification"
+        assert client.s is new_sock
+        assert client.th is new_thread
+        assert client.aborted is False
+        assert client.do_process_msgs is True
+        assert client.is_connected() is True
+
+        release_new_select.set()
+        deadline = time.monotonic() + 2.0
+        while b"new-control" not in new_sock.sent and time.monotonic() < deadline:
+            time.sleep(0.001)
+        assert new_sock.sent == [b"new-control"]
+    finally:
+        release_callback.set()
+        release_new_select.set()
+        client.stop()
+        for thread in (old_thread, client.th):
+            if thread is not None:
+                real_join(thread, 2.0)
+
+
+def test_reconnect_resets_session_state_and_socket(mocker):
+    first = _ConnectSocket()
+    second = _ConnectSocket()
+    mocker.patch("gym_donkeycar.core.client.socket.socket", side_effect=[first, second])
+    mocker.patch("gym_donkeycar.core.client.Thread", _FakeThread)
+    client = SDClient("127.0.0.1", 9091)
+    client.stop()
+    client._write_buffer.extend(b"stale")
+    client.send("stale")
+
+    client.connect()
+
+    assert first.closed is True
+    assert client.s is second
+    assert client.aborted is False
+    assert client.do_process_msgs is True
+    assert client.is_connected() is True
+    assert not client._write_buffer
+    assert client.msg is None
+    client.stop()
