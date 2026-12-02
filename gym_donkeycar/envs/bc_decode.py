@@ -7,6 +7,8 @@ policy.action_net——predict 路径 mean=action_net(latent) 原样可用。
 任何 import 了 gym_donkeycar 的进程(如 rl_eval)零改动可加载。
 """
 
+from numbers import Integral
+
 import torch
 import torch.nn as nn
 
@@ -18,6 +20,11 @@ class ExpectDecode(nn.Module):
     """
 
     def __init__(self, in_features=512, n_steer=21, n_thr=6):
+        for name, value in (("n_steer", n_steer), ("n_thr", n_thr)):
+            if isinstance(value, bool) or not isinstance(value, Integral) or value <= 0:
+                raise ValueError(f"{name} must be a positive integer")
+        n_steer = int(n_steer)
+        n_thr = int(n_thr)
         super().__init__()
         self.head_s = nn.Linear(in_features, n_steer)
         self.head_t = nn.Linear(in_features, n_thr)

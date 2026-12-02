@@ -24,6 +24,7 @@ class SimClient(SDClient):
 
         # hold onto the handler
         self.msg_handler = msg_handler
+        self._closed = False
 
         # connect to sim; SDClient invokes on_connect before starting its reader.
         super().__init__(*address)
@@ -54,8 +55,11 @@ class SimClient(SDClient):
         self.close()
 
     def close(self) -> None:
-        # Called to close client connection
-        self.stop()
-
-        if self.msg_handler:
-            self.msg_handler.on_close()
+        if getattr(self, "_closed", False):
+            return
+        self._closed = True
+        try:
+            self.stop()
+        finally:
+            if getattr(self, "msg_handler", None):
+                self.msg_handler.on_close()

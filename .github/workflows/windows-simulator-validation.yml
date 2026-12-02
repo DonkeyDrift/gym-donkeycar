@@ -67,6 +67,9 @@ jobs:
             Stop-Process -Id $process.Id -Force
             throw "simulator did not exit after update callback"
           }
+          if ($process.ExitCode -ne 0) {
+            throw "simulator exited with nonzero code $($process.ExitCode)"
+          }
 
           if (!(Test-Path $checkLog)) {
             throw "fake updater check command was not called"

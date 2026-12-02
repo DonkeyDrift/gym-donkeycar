@@ -26,7 +26,7 @@ with warnings.catch_warnings():
     import tensorflow as tf
     from tensorflow.keras import backend as K
 
-tf.logging.set_verbosity(tf.logging.ERROR)
+tf.get_logger().setLevel("ERROR")
 
 
 # In this environment we just want to reward speed, and allow collisions.
@@ -51,27 +51,40 @@ class KerasDriveAgent(KerasNNAgent):
 
     def begin(self):
         self.score = 0.0
+        self.error = None
         self.th = threading.Thread(target=self.run)
-        self.th.setDaemon(True)
+        self.th.daemon = True
         self.th.start()
 
     def wait(self):
         self.th.join()
+        if self.error is not None:
+            raise self.error
 
     def run(self):
         conf = self.conf
-        with self.graph.as_default():
-            K.set_session(self.sess)
-            self.model._make_predict_function()
+        env = None
+        try:
+            with self.graph.as_default():
+                K.set_session(self.sess)
+                self.model._make_predict_function()
 
-        env = gym.make(conf["env_name"], conf={"exe_path": "remote", "host": conf["host"], "port": conf["port"]})
+            env = gym.make(conf["env_name"], conf={"exe_path": "remote", "host": conf["host"], "port": conf["port"]})
 
-        # setup some custom reward and over functions
-        env.unwrapped.viewer.set_reward_fn(custom_reward)
-        env.unwrapped.viewer.set_episode_over_fn(custom_episode_over)
+            # setup some custom reward and over functions
+            env.unwrapped.viewer.set_reward_fn(custom_reward)
+            env.unwrapped.viewer.set_episode_over_fn(custom_episode_over)
 
-        self.simulate(env)
-        env.close()
+            self.simulate(env)
+        except Exception as exc:  # noqa: BLE001 - thread failures must reach wait()
+            self.error = exc
+        finally:
+            if env is not None:
+                try:
+                    env.close()
+                except Exception as exc:  # noqa: BLE001 - preserve close failures too
+                    if self.error is None:
+                        self.error = exc
 
     def save_model(self, filename):
         with self.graph.as_default():
@@ -120,7 +133,7 @@ class KerasDriveAgent(KerasNNAgent):
 
         if type(w1) is list:
             half = round(len(w1) / 2)
-            res[half:-1] = w2[half:-1]
+            res[half:] = w2[half:]
         else:
             l_indices = np.tril_indices_from(w2)
             res[l_indices] = w2[l_indices]
@@ -141,7 +154,7 @@ class KerasDriveAgent(KerasNNAgent):
 
     def simulate(self, env):
         # Reset the environment
-        obv, info = env.reset()
+        obv, _info = env.reset()
 
         for _ in range(self.conf["MAX_TIME_STEPS"]):
             # Select an action
@@ -165,9 +178,7 @@ class KerasDriveAgent(KerasNNAgent):
         K.set_session(sess)
 
         new_model = self.breed(parent1, parent2, sess)
-        agent = KerasDriveAgent(new_model, self.conf, sess)
-        agent.mutate()
-        return agent
+        return KerasDriveAgent(new_model, self.conf, sess)
 
 
 class GeneticPositiveRewardAlg(GeneticAlg):
@@ -179,7 +190,7 @@ class GeneticPositiveRewardAlg(GeneticAlg):
         best_agent.save_model(self.conf["out_model"])
 
 
-if __name__ == "__main__":
+def main(argv=None):
     # Initialize the donkey environment
     # where env_name one of:
     env_list = [
@@ -198,7 +209,9 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="simple_gen_driver")
     parser.add_argument("--host", type=str, default="127.0.0.1", help="host to use for tcp")
     parser.add_argument("--port", type=int, default=9091, help="port to use for tcp")
-    parser.add_argument("--test", action="store_true", help="load the trained model and play")
+    parser.add_argument(
+        "--test", action="store_true", help="reserved; use supervised_learning/evaluate.py to evaluate a model"
+    )
     parser.add_argument("--num_agents", type=int, default=8, help="how many agents in our population")
     parser.add_argument("--num_iter", type=int, default=8, help="how many generations before we stop")
     parser.add_argument("--max_steps", type=int, default=200, help="how many sim steps before we stop an epoch")
@@ -208,49 +221,50 @@ if __name__ == "__main__":
     parser.add_argument("--in_model", type=str, help=".h5 model produced by donkeycar. expects the default linear model type.")
     parser.add_argument("--out_model", type=str, default="out.h5", help=".h5 model to save.")
 
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
 
-    env_id = args.env_name
+    if args.test:
+        parser.error("--test is not supported; use examples/supervised_learning/evaluate.py instead")
 
     # only needed if TF==1.13.1
     config = tf.ConfigProto()
     config.gpu_options.allow_growth = True
 
-    if args.test:
-        pass  # todo
+    # These are the final two dense layers we will mutate.
+    # We will use the same two layers we breeding.
+    to_mutate = [14, 16]
 
-    else:
-        # These are the final two dense layers we will mutate.
-        # We will use the same two layers we breeding.
-        to_mutate = [14, 16]
+    conf = {"layers_to_mutate": to_mutate}
+    conf["layers_to_combine"] = to_mutate
+    conf["mutation_rate"] = 1.0
+    conf["mutation_max"] = 0.1
+    conf["mutation_min"] = 0.0
+    conf["mutation_decay"] = 1.0
+    conf["host"] = args.host
+    conf["port"] = args.port
+    conf["env_name"] = args.env_name
+    conf["MAX_TIME_STEPS"] = args.max_steps
+    conf["out_model"] = args.out_model
 
-        conf = {"layers_to_mutate": to_mutate}
-        conf["layers_to_combine"] = to_mutate
-        conf["mutation_rate"] = 1.0
-        conf["mutation_max"] = 0.1
-        conf["mutation_min"] = 0.0
-        conf["mutation_decay"] = 1.0
-        conf["host"] = args.host
-        conf["port"] = args.port
-        conf["env_name"] = args.env_name
-        conf["MAX_TIME_STEPS"] = args.max_steps
-        conf["out_model"] = args.out_model
+    population = []
 
-        population = []
+    for i in range(args.num_agents):
+        sess = tf.Session(config=config)
+        K.set_session(sess)
+        model = tf.keras.models.load_model(os.path.expanduser(args.in_model))
+        agent = KerasDriveAgent(model, conf, sess)
+        if i > 0:
+            agent.mutate()
+        population.append(agent)
 
-        for i in range(args.num_agents):
-            sess = tf.Session(config=config)
-            K.set_session(sess)
-            model = tf.keras.models.load_model(os.path.expanduser(args.in_model))
-            agent = KerasDriveAgent(model, conf, sess)
-            if i > 0:
-                agent.mutate()
-            population.append(agent)
+    # Try to improve
+    alg = GeneticPositiveRewardAlg(population=population, conf=conf)
+    alg.process(num_iter=args.num_iter)
 
-        # Try to improve
-        alg = GeneticPositiveRewardAlg(population=population, conf=conf)
-        alg.process(num_iter=args.num_iter)
+    # Our best agent
+    agent = alg.population[0]
+    print("final score:", agent.score)
 
-        # Our best agent
-        agent = alg.population[0]
-        print("final score:", agent.score)
+
+if __name__ == "__main__":
+    main()

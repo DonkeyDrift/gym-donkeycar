@@ -31,13 +31,15 @@ def _handler():
 def test_window_stamps_use_the_monotonic_clock(monkeypatch):
     handler = _handler()
     monkeypatch.setattr(donkey_sim.time, "monotonic", lambda: 1000.0)
-    handler._check_no_progress()  # seed _np_last_pos
+    handler._check_no_progress()  # seed the window anchor
     handler.x = 1.0
     monkeypatch.setattr(donkey_sim.time, "monotonic", lambda: 1001.0)
 
     handler._check_no_progress()
 
-    assert handler._np_window == [(1001.0, 1.0)]
+    # The window is stamped with the monotonic clock; the seed call anchors
+    # it at the starting sample.
+    assert handler._np_window == [(1000.0, 0.0), (1001.0, 1.0)]
 
 
 def test_stationary_car_terminates_after_a_full_window(monkeypatch):
@@ -73,16 +75,16 @@ def test_moving_car_is_not_terminated(monkeypatch):
 
 def test_stale_samples_are_pruned(monkeypatch):
     handler = _handler()
-    times = iter([0.0, 1.0, 20.0])
+    times = iter([0.0, 3.0, 12.0])
     monkeypatch.setattr(donkey_sim.time, "monotonic", lambda: next(times))
     handler._check_no_progress()  # seed at t=0
-    handler.x = 0.5
-    handler._check_no_progress()  # sample at t=1.0
-    handler.x = 0.5
+    handler.x = 2.0
+    handler._check_no_progress()  # 2 m travelled by t=3.0
+    handler.x = 4.0
 
-    terminated = handler._check_no_progress()  # t=20.0 prunes the old sample
+    terminated = handler._check_no_progress()  # t=12.0: moved far enough
 
-    # The only surviving sample is the one just appended, so the span is zero
-    # and the window is not full: no termination yet.
+    # The sample at t=0.0 falls outside the 10 s window and is pruned;
+    # the surviving anchor keeps its cumulative distance.
     assert terminated is False
-    assert handler._np_window == [(20.0, 0.0)]
+    assert handler._np_window == [(3.0, 2.0), (12.0, 4.0)]
