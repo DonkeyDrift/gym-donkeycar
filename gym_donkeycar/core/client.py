@@ -81,6 +81,9 @@ class SDClient:
             raise
 
         # time.sleep(pause_on_create)
+        # A successful (re)connect starts a fresh session; keep the aborted flag
+        # from a previous connection from making is_connected() report False.
+        self.aborted = False
         self.do_process_msgs = True
         try:
             self.on_connect()

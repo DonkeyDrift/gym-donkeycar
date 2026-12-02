@@ -702,7 +702,9 @@ class DonkeyUnitySimHandler(IMesgHandler):
         """奖励 v2:滑动窗(默认 10s)内遥测 pos 累计位移 < no_progress_dist(默认 1m)
         即终止——杀停车漏洞(crash_penalty 只罚死不罚不动时,弱策略停车最优)。
         窗内位移=相邻遥测 pos 欧氏距离分段累加,同步/异步通用。"""
-        now = time.time()
+        # 窗口时间只用于本进程内的差值,必须用单调钟:NTP 校时或手动改表
+        # 会让 time.time() 的窗口突然清空/膨胀,造成漏判或误杀。
+        now = time.monotonic()
         pos = (self.x, self.y, self.z)
         if self._np_last_pos is not None:
             import math as _m
@@ -761,10 +763,24 @@ class DonkeyUnitySimHandler(IMesgHandler):
 
     # ------ Socket interface ----------- #
 
+    def _update_image(self, key: str, attr: str, encoded: Any) -> None:
+        """Decode one telemetry frame, keeping the previous image on bad input.
+
+        on_telemetry() runs inside the receiver thread; letting a truncated
+        frame or malformed base64 escape would make SDClient treat it as a
+        connection loss and abort the whole episode.
+        """
+        try:
+            image = _decode_jpeg_to_rgb(base64.b64decode(encoded))
+        except (TypeError, ValueError, OSError):
+            logger.warning("ignoring undecodable telemetry image %r", key, exc_info=True)
+            return
+        setattr(self, attr, image)
+
     def on_telemetry(self, message: Dict[str, Any]) -> None:
         # img_enc="none" 时模拟器省略 image 键，仅解码存在的图像。
         if "image" in message:
-            self.image_array = _decode_jpeg_to_rgb(base64.b64decode(message["image"]))
+            self._update_image("image", "image_array", message["image"])
 
         # 记录真实遥测到达时间；reset() 不得伪造该时间。
         self.last_telemetry_ts = time.time()
@@ -772,8 +788,7 @@ class DonkeyUnitySimHandler(IMesgHandler):
         self.steps_since_reset += 1
 
         if "image_b" in message:
-            img_string_b = message["image_b"]
-            self.image_array_b = _decode_jpeg_to_rgb(base64.b64decode(img_string_b))
+            self._update_image("image_b", "image_array_b", message["image_b"])
 
         # 遥测是外部输入:模拟器/转发层可能只带整组字段的一部分(或旧版协议
         # 缺某个分量)。整组 unpack 会在接收线程里抛 KeyError,被 SDClient
@@ -872,15 +887,15 @@ class DonkeyUnitySimHandler(IMesgHandler):
         logger.debug("custom ep_over fn set.")
 
     def determine_episode_over(self):
-        # 出界判负:|cte|>max_cte 即终止(reset 后前 5 个 step 给宽限,只覆盖出生瞬间
-        # 的异常大 cte;宽限不保护"冲太远"——|cte| 极大同样终止,否则车冲出去后反而
-        # 永不判负,在野外空跑到截断)。
-        if math.fabs(self.cte) > self.max_cte:
-            if self.steps_since_reset < 5 and math.fabs(self.cte) > 2 * self.max_cte:
-                pass
-            else:
-                logger.debug(f"game over: off track cte {self.cte}")
-                self.over = True
+        # 出界判负:|cte|>max_cte 即终止。reset 后前 5 个 step 只容忍 2 倍以内的
+        # 出生尖峰;|cte|>2*max 说明车已经冲出去,宽限不保护它。宽限期间也必须
+        # 继续检查 hit/missed_checkpoint/DQ——旧的 if/elif 链会让一个处于宽限
+        # 窗口的 cte 把碰撞、漏 checkpoint 和判罚全部吞掉。
+        cte = math.fabs(self.cte)
+        in_spawn_grace = self.steps_since_reset < 5 and cte <= 2.0 * self.max_cte
+        if cte > self.max_cte and not in_spawn_grace:
+            logger.debug(f"game over: off track cte {self.cte}")
+            self.over = True
         elif self.hit != "none":
             logger.debug(f"game over: hit {self.hit}")
             self.over = True

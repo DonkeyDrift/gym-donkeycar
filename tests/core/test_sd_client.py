@@ -9,6 +9,7 @@ against a concurrent send(): a send landing inside that window used to be
 wiped by the trailing `self.msg = None` and the control frame was lost.
 """
 
+import socket
 import threading
 import time
 

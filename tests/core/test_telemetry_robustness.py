@@ -10,6 +10,7 @@ missing optional sibling fields must be tolerated, and image buffers must
 always match the declared uint8 (H, W, 3) observation space.
 """
 
+import base64
 import io
 import logging
 
@@ -87,3 +88,31 @@ def test_pil_fallback_rgb_buffer_is_unchanged(monkeypatch):
     monkeypatch.setattr(donkey_sim, "cv2", None)
     image = _decode_jpeg_to_rgb(_png_bytes("RGB"))
     assert image.shape == (4, 4, 3)
+
+
+@pytest.mark.parametrize(
+    "image",
+    [
+        "not-base64!!",
+        base64.b64encode(b"this is not an image").decode("ascii"),
+        None,
+    ],
+)
+def test_malformed_image_keeps_previous_frame(image):
+    """One corrupt frame must not escape on_telemetry and kill the connection."""
+    handler = DonkeyUnitySimHandler(_conf())
+    previous = handler.image_array.copy()
+
+    handler.on_telemetry({"image": image})
+
+    np.testing.assert_array_equal(handler.image_array, previous)
+
+
+def test_malformed_second_image_keeps_previous_frame():
+    handler = DonkeyUnitySimHandler(_conf())
+    handler.on_telemetry({"image_b": base64.b64encode(_png_bytes("RGB")).decode("ascii")})
+    previous = handler.image_array_b.copy()
+
+    handler.on_telemetry({"image_b": "not-base64!!"})
+
+    np.testing.assert_array_equal(handler.image_array_b, previous)
