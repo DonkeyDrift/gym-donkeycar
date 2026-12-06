@@ -690,10 +690,14 @@ class DonkeyUnitySimHandler(IMesgHandler):
             values = np.asarray(action)
         except (TypeError, ValueError) as exc:
             raise ValueError("action must contain exactly two finite in-bounds numbers") from exc
-        if values.shape != (2,):
+        # donkeycar 侧动作约定是 [steering, throttle, brake]（upstream dgym
+        # 自 2020 年起一直传三元素），模拟器没有刹车维度，第三位忽略；
+        # 2026-11-30 加固收紧成恰好 2 元素后与 DonkeyDrift dgym 契约撞车
+        # （每次 step 抛异常 → 重连风暴），恢复兼容两种形状。
+        if values.shape not in ((2,), (3,)):
             raise ValueError("action must contain exactly two finite in-bounds numbers")
 
-        steer, throttle = values
+        steer, throttle = values[0], values[1]
         for name, value in (("steering", steer), ("throttle", throttle)):
             if isinstance(value, (bool, np.bool_)) or not isinstance(value, Real) or not math.isfinite(value):
                 raise ValueError(f"action {name} must be a finite number")
