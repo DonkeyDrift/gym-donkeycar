@@ -433,6 +433,12 @@ class DonkeyUnitySimHandler(IMesgHandler):
                 self.camera_img_size = (height, width, depth)
                 self.image_array = np.zeros(self.camera_img_size, dtype=np.uint8)
                 self.last_obs = self.image_array
+            # 扁平 conf 直连路径(DonkeyDrift dgym):fps/jpeg_quality 等相机
+            # 键不在嵌套 cam_config 里,须从顶层补传,否则 sim 端收不到
+            # fps 键、默认 20fps 出帧(2026-12-06 实测)。
+            for key in ("fps", "jpeg_quality"):
+                if key in conf and key not in cam_config:
+                    cam_config[key] = conf[key]
             self.send_cam_config(**cam_config)
             logger.info(f"done sending cam config. {cam_config}")
 
@@ -515,6 +521,7 @@ class DonkeyUnitySimHandler(IMesgHandler):
                 "rot_y",
                 "rot_z",
                 "fps",
+                "jpeg_quality",
             ],
         )
         if cam_config != {}:
@@ -972,7 +979,13 @@ class DonkeyUnitySimHandler(IMesgHandler):
         if image_b_key in message:
             image_b = self._decode_telemetry_image(message[image_b_key], image_b_key, self.camera_img_size_b)
             if image_b is None:
-                return
+                # 未请求 B 相机(cam_config_b 缺失)时,模拟器可能仍在发送默认
+                # 分辨率的 imageb(实测 120×160):把它当可选字段忽略,而不是
+                # 拒收整帧——否则主图像 1280×960 也被连带丢弃,源帧率钉死。
+                if self.camera_img_size_b is None:
+                    image_b = None
+                else:
+                    return
 
         try:
             updates = self._validated_telemetry_updates(message)
@@ -1205,6 +1218,7 @@ class DonkeyUnitySimHandler(IMesgHandler):
         rot_y: float = 0.0,
         rot_z: float = 0.0,
         fps: float = 0.0,
+        jpeg_quality: int = 0,
     ) -> None:
         """Camera config
         set any field to Zero to get the default camera setting.
@@ -1235,6 +1249,8 @@ class DonkeyUnitySimHandler(IMesgHandler):
         # 仅显式请求正帧率时发键，保持旧模拟器协议兼容。
         if fps > 0:
             msg["fps"] = str(fps)
+        if jpeg_quality > 0:
+            msg["jpeg_quality"] = str(jpeg_quality)
         self.blocking_send(msg)
         time.sleep(0.1)
 
