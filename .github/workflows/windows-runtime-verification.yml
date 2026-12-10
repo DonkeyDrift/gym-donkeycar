@@ -1,0 +1,68 @@
+name: Windows runtime verification
+
+on:
+  workflow_dispatch:
+
+jobs:
+  verify:
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.10"
+
+      - name: Download verification sim build (draft release)
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: gh release download win-verify-20261210 --repo DonkeyDrift/gym-donkeycar --pattern "DonkeySimWin.zip"
+
+      - name: Unzip sim
+        shell: pwsh
+        run: Expand-Archive -Path DonkeySimWin.zip -DestinationPath sim_win
+
+      - name: Install client
+        run: pip install -e .
+
+      - name: Start sim
+        shell: pwsh
+        run: |
+          $p = Start-Process -FilePath "sim_win\donkey_sim.exe" `
+            -ArgumentList "--port","9091","--host","127.0.0.1","-batchmode","-nographics","--max_fps","15","-logFile","sim_log.txt" `
+            -WorkingDirectory "sim_win" -PassThru `
+            -RedirectStandardOutput sim_stdout.txt -RedirectStandardError sim_stderr.txt
+          $p.Id | Out-File -Encoding ascii sim_pid.txt
+          for ($i = 0; $i -lt 120; $i++) {
+            if (Test-NetConnection -ComputerName 127.0.0.1 -Port 9091 -InformationLevel Quiet) { break }
+            Start-Sleep 1
+          }
+          if (-not (Test-NetConnection -ComputerName 127.0.0.1 -Port 9091 -InformationLevel Quiet)) {
+            throw "sim did not start listening on 9091"
+          }
+
+      - name: Run deep test
+        shell: pwsh
+        run: |
+          python tests/windows_sim_deeptest.py *> deeptest_out.txt
+          Get-Content deeptest_out.txt
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Stop sim
+        if: always()
+        shell: pwsh
+        run: |
+          if (Test-Path sim_pid.txt) {
+            Stop-Process -Id (Get-Content sim_pid.txt) -Force -ErrorAction SilentlyContinue
+          }
+
+      - name: Upload logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-verify-logs
+          path: |
+            sim_win/sim_log.txt
+            sim_stdout.txt
+            sim_stderr.txt
+            deeptest_out.txt
