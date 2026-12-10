@@ -34,7 +34,7 @@ jobs:
       - name: Install client
         run: pip install -e .
 
-      - name: Start sim and run deep test (same step: Actions may reap children at step boundaries)
+      - name: "Start sim and run deep test (same step; Actions may reap children at step boundaries)"
         shell: pwsh
         run: |
           $p = Start-Process -FilePath "sim_win\donkey_sim.exe" `
@@ -54,7 +54,7 @@ jobs:
           if (-not $p.HasExited) {
             python tests/windows_sim_deeptest.py *> deeptest_out.txt
           } else {
-            "sim exited early, code " + $p.ExitCode | Out-File deeptest_out.txt
+            '"sim exited early, code " + $p.ExitCode' | Out-File deeptest_out.txt
           }
           Get-Content deeptest_out.txt
           Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue
