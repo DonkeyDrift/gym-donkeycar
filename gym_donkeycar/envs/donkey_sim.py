@@ -374,6 +374,10 @@ class DonkeyUnitySimHandler(IMesgHandler):
             try:
                 client.connect()
                 logger.info("reconnected after scene switch")
+                # 滑动窗口:每次成功重连都重置期限。场景往返在慢机器上可能
+                # 超过固定 30s(Windows runner 实测:menu 加载+load_scene+track
+                # 重载后断连才到),固定期限会在下一跳前过期。
+                self._scene_switch_deadline = time.monotonic() + self.scene_switch_reconnect_timeout
                 # 连接成功即返回;若又被下一次场景切换断开,on_abort 会再次调度。
                 return
             except Exception as exc:  # noqa: BLE001 - 重连窗口内连接被拒/未监听属预期
