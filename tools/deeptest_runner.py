@@ -116,9 +116,14 @@ def phase_menu():
         connected = env.viewer.client.is_connected()
         if not connected:
             saw_disconnect = True
-        if saw_disconnect and connected and h.loaded and h.frame_id > pre:
-            ok = True
-            break
+        if saw_disconnect and connected and h.loaded:
+            # 场景往返后新车 handler 的 frame_id 从 0 重新计数,不能用 >pre
+            # 判定;改为「重连后观测到任何新遥测(frame_id 变化)」。
+            fid0 = h.frame_id
+            time.sleep(2.0)
+            if h.frame_id != fid0:
+                ok = True
+                break
     print("  E: recovered with new telemetry=%s (frame %s->%s)" % (ok, pre, h.frame_id), flush=True)
     if ok:
         last = h.frame_id
