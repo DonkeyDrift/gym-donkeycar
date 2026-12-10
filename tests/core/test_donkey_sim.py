@@ -679,6 +679,97 @@ def test_default_cam_resolution_sends_no_cam_config():
     assert not any(message["msg_type"] == "cam_config" for message in sent)
 
 
+class _FakeClient:
+    """Minimal SimClient double recording stop/connect calls."""
+
+    def __init__(self):
+        self.stopped = 0
+        self.connected = 0
+        self.connect_error = None
+
+    def stop(self):
+        self.stopped += 1
+
+    def connect(self):
+        self.connected += 1
+        if self.connect_error is not None:
+            raise self.connect_error
+
+    def queue_message(self, message):
+        pass
+
+
+def test_abort_after_exit_scene_reconnects_once():
+    """exit_scene destroys the sim-side connection on scene switch; the client
+    must reconnect once so the env keeps working (bundled gym_test.py calls
+    exit_scene before simulating)."""
+    handler = DonkeyUnitySimHandler(
+        {
+            "level": "generated_track",
+            "max_cte": 8.0,
+            "cam_resolution": (4, 4, 3),
+            "log_level": logging.CRITICAL,
+        }
+    )
+    handler.scene_switch_reconnect_timeout = 1.0
+    client = _FakeClient()
+    handler.client = client
+
+    handler.send_exit_scene()
+    assert handler._reconnect_after_exit is True
+
+    handler.on_abort({"msg_type": "aborted"})
+
+    deadline = time.monotonic() + 3.0
+    while client.connected < 1 and time.monotonic() < deadline:
+        time.sleep(0.02)
+
+    assert client.connected == 1
+    assert client.stopped == 1
+    assert handler._reconnect_after_exit is False
+
+
+def test_abort_without_exit_scene_does_not_reconnect():
+    handler = DonkeyUnitySimHandler(
+        {
+            "level": "generated_track",
+            "max_cte": 8.0,
+            "cam_resolution": (4, 4, 3),
+            "log_level": logging.CRITICAL,
+        }
+    )
+    client = _FakeClient()
+    handler.client = client
+
+    handler.on_abort({"msg_type": "aborted"})
+    time.sleep(0.2)
+
+    assert client.connected == 0
+    assert client.stopped == 1
+
+
+def test_scene_reconnect_retries_until_deadline():
+    handler = DonkeyUnitySimHandler(
+        {
+            "level": "generated_track",
+            "max_cte": 8.0,
+            "cam_resolution": (4, 4, 3),
+            "log_level": logging.CRITICAL,
+        }
+    )
+    handler.scene_switch_reconnect_timeout = 0.3
+    client = _FakeClient()
+    client.connect_error = ConnectionError("scene still loading")
+    handler.client = client
+
+    handler.send_exit_scene()
+    handler.on_abort({"msg_type": "aborted"})
+    time.sleep(0.8)
+
+    assert client.connected >= 1
+    assert handler.client is None  # never reconnected; session stays terminated
+
+
 def test_no_progress_sparse_stationary_observations_terminate():
     handler = _handler_with_mock_client()
     handler.no_progress_timeout = 10.0

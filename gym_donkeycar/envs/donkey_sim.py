@@ -9,6 +9,7 @@ import logging
 import math
 import os
 import random
+import threading
 import time
 import types
 from collections.abc import Mapping
@@ -233,6 +234,10 @@ class DonkeyUnitySimHandler(IMesgHandler):
         self.done_on_flip = conf.get("done_on_flip", True)
         # 训练专用:连接中断或等不到新遥测时抛异常(毒化可见),而非静默返回陈旧观测
         self.raise_on_stale = conf.get("raise_on_stale", False)
+        # exit_scene 触发的断连允许一次性自动重连(场景切换会销毁 sim 端连接);
+        # 重连窗口默认 15s,短于场景加载+端口重绑时间会放弃并保持断连状态。
+        self._reconnect_after_exit = False
+        self.scene_switch_reconnect_timeout = 15.0
         self.done_on_stuck = conf.get("done_on_stuck", True)
         self.stuck_time_thresh = conf.get("stuck_time_thresh", 2.5)
         # 单因子奖励修复(P3):非截断终止统一扣固定值。默认 0=关闭=旧行为,
@@ -350,6 +355,29 @@ class DonkeyUnitySimHandler(IMesgHandler):
         self.on_disconnect()
         if client is not None:
             client.stop()
+        # exit_scene 会触发 sim 端场景切换,menu→track 时客户端模板随旧场景
+        # 销毁、TCP 连接被关闭(2026-12-10 实机复现):仅对主动发过 exit_scene
+        # 的断连做一次性自动重连,其余断连维持现有终止语义。
+        if self._reconnect_after_exit and client is not None:
+            self._reconnect_after_exit = False
+            threading.Thread(
+                target=self._reconnect_worker,
+                args=(client,),
+                name="donkey-sim-scene-reconnect",
+                daemon=True,
+            ).start()
+
+    def _reconnect_worker(self, client: "SimClient") -> None:
+        deadline = time.monotonic() + self.scene_switch_reconnect_timeout
+        while time.monotonic() < deadline:
+            try:
+                client.connect()
+                logger.info("reconnected after scene switch")
+                return
+            except Exception as exc:  # noqa: BLE001 - 重连窗口内连接被拒/未监听属预期
+                logger.warning("reconnect after scene switch failed: %s", exc)
+                time.sleep(0.5)
+        logger.error("gave up reconnecting after scene switch")
 
     def on_need_car_config(self, message: Dict[str, Any]) -> None:
         logger.info("on need car config")
@@ -1173,6 +1201,9 @@ class DonkeyUnitySimHandler(IMesgHandler):
         self.queue_message(msg)
 
     def send_exit_scene(self) -> None:
+        # exit_scene 之后 sim 端会做 menu→track 场景切换并销毁旧连接,
+        # 提前标记:本次断连按预期处理并自动重连一次(见 on_abort)。
+        self._reconnect_after_exit = True
         msg = {"msg_type": "exit_scene"}
         self.queue_message(msg)
 
