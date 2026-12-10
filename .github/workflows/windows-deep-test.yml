@@ -42,7 +42,8 @@ jobs:
           RELEASE_TAG: ${{ inputs.release_tag || 'win-deeptest' }}
         run: |
           # gh release download 对 draft 不可见;经 API 列表(含 draft)按 tag 取资产
-          $asset = gh api repos/DonkeyDrift/gym-donkeycar/releases --jq ".[] | select(.tag_name==`"$env:RELEASE_TAG`") | .assets[] | select(.name==`"DonkeySimWin.zip`") | .url"
+          $jq = '.[] | select(.tag_name=="' + $env:RELEASE_TAG + '") | .assets[] | select(.name=="DonkeySimWin.zip") | .url'
+          $asset = gh api repos/DonkeyDrift/gym-donkeycar/releases --jq $jq
           if (-not $asset) { throw "draft release asset not found" }
           New-Item -ItemType Directory -Force -Path package | Out-Null
           gh api $asset -H "Accept: application/octet-stream" > package/DonkeySimWin.zip
