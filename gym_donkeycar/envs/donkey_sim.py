@@ -255,6 +255,10 @@ class DonkeyUnitySimHandler(IMesgHandler):
         # sensor size - height, width, depth
         self.camera_img_size = conf["cam_resolution"]
         self.camera_img_size_b = self.camera_img_size
+        # B 相机是否已经过 cam_config_b 配置:未配置时模拟器仍可能发送默认
+        # 分辨率的 stray imageb,须忽略而非拒收整帧(camera_img_size_b 恒为
+        # tuple,不能用 None 判断配置与否——2026-12-10 实测死分支)。
+        self.camera_b_configured = False
         self.image_array = np.zeros(self.camera_img_size, dtype=np.uint8)
         self.image_array_b = None
         self.last_obs = self.image_array
@@ -394,6 +398,15 @@ class DonkeyUnitySimHandler(IMesgHandler):
             self.set_car_config(conf["car_config"])
             logger.info("done sending car config.")
 
+        # 只设置 cam_resolution 而不设 cam_config 时,sim 相机保持场景默认
+        # 120×160,与本地声明的观测空间不符——每一帧都被尺寸校验拒收、
+        # obs 永久冻结且无报错(2026-12-10 实机验收踩中)。此处从
+        # cam_resolution 推导相机配置一并下发;默认 120×160 与 sim 默认
+        # 一致,不发消息、保持零配置行为不变。
+        cam_resolution = conf.get("cam_resolution")
+        if "cam_config" not in conf and cam_resolution is not None and tuple(cam_resolution) != (120, 160, 3):
+            conf["cam_config"] = {}
+
         if "cam_config" in conf.keys():
             cam_config = self.extract_keys(
                 conf["cam_config"],
@@ -479,6 +492,7 @@ class DonkeyUnitySimHandler(IMesgHandler):
             else:
                 cam_config_b["img_d"] = depth
             self.camera_img_size_b = (height, width, depth)
+            self.camera_b_configured = True
             self.send_cam_config(**cam_config_b, msg_type="cam_config_b")
             logger.info(f"done sending cam config B. {cam_config_b}")
             self.image_array_b = np.zeros(self.camera_img_size_b, dtype=np.uint8)
@@ -834,9 +848,16 @@ class DonkeyUnitySimHandler(IMesgHandler):
         dist = total_distance - self._np_window[0][1]
         # Measure before pruning so a sparse sample still spans the elapsed
         # stationary gap instead of discarding the window's starting anchor.
-        # 窗满判定留 0.25s 容差:修剪用 t >= now-timeout,最老帧比 now-timeout 新
-        # 最多一个步长,span 永远差一步到不了 timeout(2026-10-20 探针实测定案)
-        if span >= self.no_progress_timeout - 0.25 and dist < self.no_progress_dist:
+        # 窗满判定容差随实测遥测间隔缩放(上限 0.25s 保留历史行为):固定
+        # 0.25s 容差对小 timeout 会让阈值变负、第二个遥测样本即终止
+        # (2026-12-10 实测 no_progress_timeout=0.1 秒杀)。稀疏采样
+        # (dt>=0.5s)时容差回到 0.25s,既有训练基线行为不变。
+        if len(self._np_window) >= 2:
+            last_dt = self._np_window[-1][0] - self._np_window[-2][0]
+            slack = max(min(0.25, last_dt * 0.5), 1e-6)
+        else:
+            slack = 0.25
+        if span >= self.no_progress_timeout - slack and dist < self.no_progress_dist:
             logger.debug(f"game over: no progress {dist:.2f}m in {span:.1f}s")
             self.over = True
             return True
@@ -985,8 +1006,9 @@ class DonkeyUnitySimHandler(IMesgHandler):
             if image_b is None:
                 # 未请求 B 相机(cam_config_b 缺失)时,模拟器可能仍在发送默认
                 # 分辨率的 imageb(实测 120×160):把它当可选字段忽略,而不是
-                # 拒收整帧——否则主图像 1280×960 也被连带丢弃,源帧率钉死。
-                if self.camera_img_size_b is None:
+                # 拒收整帧——否则主图像也被连带丢弃,源帧率钉死。配置过 B
+                # 相机后保持严格:尺寸不符/损坏的 imageb 拒收整帧。
+                if not self.camera_b_configured:
                     image_b = None
                 else:
                     return

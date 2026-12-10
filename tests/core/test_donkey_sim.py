@@ -607,6 +607,78 @@ def test_camera_b_frame_is_validated_against_its_own_resolution():
     assert handler.cte == 0.0
 
 
+def test_unconfigured_camera_b_ignores_stray_default_imageb():
+    """A stray default-resolution imageb must not reject the whole telemetry
+    frame when cam_config_b was never sent. The previous guard checked
+    ``camera_img_size_b is None``, which is never true, so the tolerance
+    branch was dead code and every frame was dropped."""
+    conf = _conf(9091)
+    conf["cam_resolution"] = (4, 6, 3)
+    handler = DonkeyUnitySimHandler(conf)
+    sent = []
+    handler.client = SimpleNamespace(
+        is_connected=lambda: True,
+        send_now=sent.append,
+        queue_message=lambda message: None,
+    )
+
+    with patch("gym_donkeycar.envs.donkey_sim.time.sleep"):
+        handler.send_config(conf)
+
+    assert handler.camera_b_configured is False
+
+    frame = json.loads(_telemetry_frame(w=6, h=4).decode())
+    frame["cte"] = 9.0
+    frame["imageb"] = json.loads(_telemetry_frame(w=160, h=120, image_key="imageb").decode())["imageb"]
+
+    handler.on_telemetry(frame)
+
+    assert handler.cte == 9.0
+    assert handler.image_array_b is None
+    _, _, _, info = handler.observe()
+    assert "image_b" not in info
+
+
+def test_cam_resolution_only_conf_sends_matching_cam_config():
+    """A conf that only sets cam_resolution must still send cam_config with
+    the declared img_w/img_h; otherwise the sim keeps its default 120×160 and
+    every frame is rejected by the shape check (obs frozen, no error)."""
+    conf = _conf(9091)  # cam_resolution (24, 32, 3), no cam_config
+    handler = DonkeyUnitySimHandler(conf)
+    sent = []
+    handler.client = SimpleNamespace(
+        is_connected=lambda: True,
+        send_now=sent.append,
+        queue_message=lambda message: None,
+    )
+
+    with patch("gym_donkeycar.envs.donkey_sim.time.sleep"):
+        handler.send_config(conf)
+
+    camera_message = next(message for message in sent if message["msg_type"] == "cam_config")
+    assert int(camera_message["img_w"]) == 32
+    assert int(camera_message["img_h"]) == 24
+
+
+def test_default_cam_resolution_sends_no_cam_config():
+    """The default cam_resolution matches the sim default: no cam_config
+    message is sent, keeping the legacy zero-config behaviour."""
+    conf = _conf(9091)
+    conf["cam_resolution"] = (120, 160, 3)
+    handler = DonkeyUnitySimHandler(conf)
+    sent = []
+    handler.client = SimpleNamespace(
+        is_connected=lambda: True,
+        send_now=sent.append,
+        queue_message=lambda message: None,
+    )
+
+    with patch("gym_donkeycar.envs.donkey_sim.time.sleep"):
+        handler.send_config(conf)
+
+    assert not any(message["msg_type"] == "cam_config" for message in sent)
+
+
 def test_no_progress_sparse_stationary_observations_terminate():
     handler = _handler_with_mock_client()
     handler.no_progress_timeout = 10.0
@@ -617,6 +689,24 @@ def test_no_progress_sparse_stationary_observations_terminate():
     ):
         assert handler._check_no_progress() is False
         assert handler._check_no_progress() is True
+
+
+def test_no_progress_small_timeout_waits_for_the_configured_window():
+    """Regression: a fixed 0.25 s slack made the threshold negative for small
+    timeouts, terminating on the second telemetry sample. The slack now
+    scales with the observed inter-sample interval, so a 0.1 s window needs
+    roughly 0.1 s of samples at 20 Hz telemetry."""
+    handler = _handler_with_mock_client()
+    handler.no_progress_timeout = 0.1
+    handler.no_progress_dist = 1.0
+
+    clocks = iter([0.0, 0.05, 0.10, 0.15])
+    with patch("gym_donkeycar.envs.donkey_sim.time.monotonic", side_effect=lambda: next(clocks)), patch(
+        "gym_donkeycar.envs.donkey_sim.time.time", side_effect=AssertionError("wall clock must not be used")
+    ):
+        assert handler._check_no_progress() is False  # seed the window anchor
+        assert handler._check_no_progress() is False  # t=0.05: window not yet elapsed
+        assert handler._check_no_progress() is True  # t=0.10: full window, no movement
 
     assert handler.over is True
 

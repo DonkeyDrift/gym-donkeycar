@@ -349,10 +349,6 @@ class SDClient:
                         # json.loads 同样会拒绝该帧,丢弃行为不变。
                         newline_at = localbuffer.find("\n", scan_index)
                         for match in _JSON_STRUCT_RE.finditer(localbuffer, scan_index):
-                            # 推进扫描游标:帧被 TCP 分片时,下一轮从已扫描
-                            # 位置继续,已处理的 token 不得重复计数
-                            # (in_string/depth 状态跨轮持久,与旧实现一致)。
-                            scan_index = match.end()
                             if newline_at != -1 and match.start() > newline_at:
                                 logger.error(
                                     "discarding malformed JSON record: %r",
@@ -363,22 +359,29 @@ class SDClient:
                                 break
                             char = localbuffer[match.start()]
                             if char == '"':
+                                # 反斜杠计数必须用推进前的 scan_index(上一 token
+                                # 之后):转义引号前连续奇数个反斜杠不闭合字符串。
+                                # 游标在计数后推进,否则 pos >= scan_index 永假,
+                                # 计数沦为死代码(2026-12-10 复现:含 \" 的合法帧被弃)。
                                 backslashes = 0
                                 pos = match.start() - 1
                                 while pos >= scan_index and localbuffer[pos] == "\\":
                                     backslashes += 1
                                     pos -= 1
+                                scan_index = match.end()
                                 if backslashes % 2 == 1:
                                     continue
                                 in_string = not in_string
-                            elif not in_string:
-                                if char == "{":
-                                    depth += 1
-                                elif char == "}":
-                                    depth -= 1
-                                    if depth == 0:
-                                        end = match.end()
-                                        break
+                            else:
+                                scan_index = match.end()
+                                if not in_string:
+                                    if char == "{":
+                                        depth += 1
+                                    elif char == "}":
+                                        depth -= 1
+                                        if depth == 0:
+                                            end = match.end()
+                                            break
 
                         if not frame_started:
                             continue
