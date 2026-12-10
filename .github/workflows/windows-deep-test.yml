@@ -1,0 +1,106 @@
+name: Windows deep test
+
+# 跨平台运行时验证（Windows 半场）：本地 macOS 交叉构建 Windows player，
+# 经草稿 release 传入，在 GitHub Windows runner 上跑六阶段协议深测
+# （-batchmode -nographics，无相机状态量模式；图像路径需 GPU 机器另行验证）。
+on:
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: draft release tag carrying DonkeySimWin.zip
+        required: true
+        default: win-deeptest
+      sim_port:
+        description: simulator TCP port
+        required: false
+        default: "9091"
+
+jobs:
+  deeptest:
+    runs-on: windows-latest
+    timeout-minutes: 30
+
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: Tony
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install client dependencies
+        run: python -m pip install gymnasium numpy pillow
+
+      - name: Download draft validation package
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          New-Item -ItemType Directory -Force -Path package | Out-Null
+          gh release download "${{ inputs.release_tag }}" `
+            --repo DonkeyDrift/gym-donkeycar `
+            --pattern "DonkeySimWin.zip" `
+            --dir package
+          if (!(Test-Path "package/DonkeySimWin.zip") -or (Get-Item "package/DonkeySimWin.zip").Length -eq 0) {
+            throw "downloaded package is missing or empty"
+          }
+
+      - name: Expand validation package
+        shell: pwsh
+        run: |
+          Expand-Archive -Path "package/DonkeySimWin.zip" -DestinationPath expanded
+          $executable = Join-Path $PWD "expanded/DonkeySimWin/Donkey Sim.exe"
+          if (!(Test-Path $executable)) {
+            throw "Donkey Sim.exe was not found"
+          }
+
+      - name: Run simulator and deep test
+        shell: pwsh
+        run: |
+          $root = Join-Path $PWD "expanded/DonkeySimWin"
+          $executable = Join-Path $root "Donkey Sim.exe"
+          $unityLog = Join-Path $env:RUNNER_TEMP "donkey_sim_deeptest.log"
+          $process = Start-Process -FilePath $executable `
+            -WorkingDirectory $root `
+            -ArgumentList @("--host", "127.0.0.1", "--port", "${{ inputs.sim_port }}", "--max_fps", "15", "-batchmode", "-nographics", "-logFile", $unityLog) `
+            -PassThru
+
+          try {
+            $deadline = (Get-Date).AddSeconds(120)
+            $ready = $false
+            while ((Get-Date) -lt $deadline) {
+              if (Test-NetConnection -ComputerName 127.0.0.1 -Port ${{ inputs.sim_port }} -InformationLevel Quiet -WarningAction SilentlyContinue) {
+                $ready = $true
+                break
+              }
+              Start-Sleep -Seconds 2
+            }
+            if (!$ready) {
+              throw "simulator did not start listening on ${{ inputs.sim_port }}"
+            }
+
+            $env:DONKEY_SIM_PORT = "${{ inputs.sim_port }}"
+            python tools/deeptest_runner.py
+            if ($LASTEXITCODE -ne 0) {
+              throw "deep test failed with exit code $LASTEXITCODE"
+            }
+          }
+          finally {
+            if (!$process.HasExited) {
+              Stop-Process -Id $process.Id -Force
+            }
+            if (Test-Path $unityLog) {
+              Write-Host "--- simulator log tail ---"
+              Get-Content $unityLog -Tail 40
+            }
+          }
+
+      - name: Upload simulator log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: donkey-sim-deeptest-log
+          path: ${{ runner.temp }}/donkey_sim_deeptest.log
+          if-no-files-found: ignore
