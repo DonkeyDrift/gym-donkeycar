@@ -39,12 +39,13 @@ jobs:
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ inputs.release_tag || 'win-deeptest' }}
         run: |
+          # gh release download 对 draft 不可见;经 API 列表(含 draft)按 tag 取资产
+          $asset = gh api repos/DonkeyDrift/gym-donkeycar/releases --jq ".[] | select(.tag_name==`"$env:RELEASE_TAG`") | .assets[] | select(.name==`"DonkeySimWin.zip`") | .url"
+          if (-not $asset) { throw "draft release asset not found" }
           New-Item -ItemType Directory -Force -Path package | Out-Null
-          gh release download "${{ inputs.release_tag || 'win-deeptest' }}" `
-            --repo DonkeyDrift/gym-donkeycar `
-            --pattern "DonkeySimWin.zip" `
-            --dir package
+          gh api $asset -H "Accept: application/octet-stream" > package/DonkeySimWin.zip
           if (!(Test-Path "package/DonkeySimWin.zip") -or (Get-Item "package/DonkeySimWin.zip").Length -eq 0) {
             throw "downloaded package is missing or empty"
           }
