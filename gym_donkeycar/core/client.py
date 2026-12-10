@@ -236,7 +236,12 @@ class SDClient:
                 pass
             sock.close()
         if thread is not None and thread is not current_thread():
-            thread.join(timeout=2.0)
+            try:
+                thread.join(timeout=2.0)
+            except RuntimeError:
+                # Python 3.14 解释器收尾阶段 join 抛 PythonFinalizationError
+                # (RuntimeError 子类):关闭语义不变,静默处理(2026-12-10 Linux 3.14 实测)。
+                pass
         with self._write_lock:
             self._write_buffer.clear()
 
