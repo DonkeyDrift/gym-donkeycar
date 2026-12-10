@@ -71,24 +71,24 @@ jobs:
           $unityLog = Join-Path $env:RUNNER_TEMP "donkey_sim_deeptest.log"
           $process = Start-Process -FilePath $executable `
             -WorkingDirectory $root `
-            -ArgumentList @("--host", "127.0.0.1", "--port", "${{ inputs.sim_port }}", "--max_fps", "15", "-batchmode", "-nographics", "-logFile", $unityLog) `
+            -ArgumentList @("--host", "127.0.0.1", "--port", "${{ inputs.sim_port || '9091' }}", "--max_fps", "15", "-batchmode", "-nographics", "-logFile", $unityLog) `
             -PassThru
 
           try {
             $deadline = (Get-Date).AddSeconds(120)
             $ready = $false
             while ((Get-Date) -lt $deadline) {
-              if (Test-NetConnection -ComputerName 127.0.0.1 -Port ${{ inputs.sim_port }} -InformationLevel Quiet -WarningAction SilentlyContinue) {
+              if (Test-NetConnection -ComputerName 127.0.0.1 -Port ${{ inputs.sim_port || '9091' }} -InformationLevel Quiet -WarningAction SilentlyContinue) {
                 $ready = $true
                 break
               }
               Start-Sleep -Seconds 2
             }
             if (!$ready) {
-              throw "simulator did not start listening on ${{ inputs.sim_port }}"
+              throw "simulator did not start listening on ${{ inputs.sim_port || '9091' }}"
             }
 
-            $env:DONKEY_SIM_PORT = "${{ inputs.sim_port }}"
+            $env:DONKEY_SIM_PORT = "${{ inputs.sim_port || '9091' }}"
             python tools/deeptest_runner.py
             if ($LASTEXITCODE -ne 0) {
               throw "deep test failed with exit code $LASTEXITCODE"
