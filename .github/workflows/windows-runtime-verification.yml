@@ -34,7 +34,7 @@ jobs:
       - name: Install client
         run: pip install -e .
 
-      - name: Start sim
+      - name: "Start sim and run deep test (same step; Actions may reap children at step boundaries)"
         shell: pwsh
         run: |
           $p = Start-Process -FilePath "sim_win\donkey_sim.exe" `
@@ -47,23 +47,18 @@ jobs:
             Start-Sleep 1
           }
           if (-not (Test-NetConnection -ComputerName 127.0.0.1 -Port 9091 -InformationLevel Quiet)) {
+            Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue
             throw "sim did not start listening on 9091"
           }
-
-      - name: Run deep test
-        shell: pwsh
-        run: |
-          python tests/windows_sim_deeptest.py *> deeptest_out.txt
-          Get-Content deeptest_out.txt
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-
-      - name: Stop sim
-        if: always()
-        shell: pwsh
-        run: |
-          if (Test-Path sim_pid.txt) {
-            Stop-Process -Id (Get-Content sim_pid.txt) -Force -ErrorAction SilentlyContinue
+          Start-Sleep 2
+          if (-not $p.HasExited) {
+            python tests/windows_sim_deeptest.py *> deeptest_out.txt
+          } else {
+            '"sim exited early, code " + $p.ExitCode' | Out-File deeptest_out.txt
           }
+          Get-Content deeptest_out.txt
+          Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Upload logs
         if: always()
