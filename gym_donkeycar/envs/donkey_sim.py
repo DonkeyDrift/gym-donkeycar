@@ -240,7 +240,10 @@ class DonkeyUnitySimHandler(IMesgHandler):
         # 不够——恢复窗口内每次断连都重试,car_loaded 到达即结束窗口。
         self._scene_switch_recovering = False
         self._scene_switch_deadline = 0.0
-        self.scene_switch_reconnect_timeout = 30.0
+        # 恢复窗口 180s:Windows runner 上 menu 场景加载 ~90s(2026-12-10 run 12
+        # 实测),load_scene 到 menu→track 第二次断连之间无消息可重置窗口,
+        # 30s 会在空档内过期。窗口仅作用于 exit_scene 恢复期,普通断连语义不变。
+        self.scene_switch_reconnect_timeout = 180.0
         self.done_on_stuck = conf.get("done_on_stuck", True)
         self.stuck_time_thresh = conf.get("stuck_time_thresh", 2.5)
         # 单因子奖励修复(P3):非截断终止统一扣固定值。默认 0=关闭=旧行为,
@@ -631,6 +634,11 @@ class DonkeyUnitySimHandler(IMesgHandler):
             return
         msg_type = message["msg_type"]
         logger.debug("got message :" + msg_type)
+        # 场景切换恢复窗口:任何正常消息都证明链路存活,重置期限。
+        # Windows runner 上 menu 场景加载 ~90s,仅靠「重连成功」重置的滑动
+        # 窗口会在 menu→track 的第二次断连前过期(2026-12-10 run 12 实测)。
+        if self._scene_switch_recovering and msg_type != "aborted":
+            self._scene_switch_deadline = time.monotonic() + self.scene_switch_reconnect_timeout
         if msg_type in self.fns:
             self.fns[msg_type](message)
         else:
