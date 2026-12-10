@@ -236,6 +236,43 @@ def test_unterminated_frame_is_bounded(monkeypatch):
 
 
 @pytest.mark.parametrize(
+    "chunks,expected",
+    [
+        (
+            # Escaped quote inside a string value must not close the string.
+            [b'{"msg_type":"note","text":"a\\"b"}\n{"msg_type":"ping"}\n'],
+            [{"msg_type": "note", "text": 'a"b'}, {"msg_type": "ping"}],
+        ),
+        (
+            # An even number of backslashes means the quote is unescaped.
+            [b'{"msg_type":"note","text":"a\\\\b"}\n{"msg_type":"ping"}\n'],
+            [{"msg_type": "note", "text": "a\\b"}, {"msg_type": "ping"}],
+        ),
+    ],
+    ids=["escaped-quote", "even-backslashes"],
+)
+def test_escaped_quotes_inside_strings_keep_frame_boundaries(monkeypatch, chunks, expected):
+    """The framing scanner must count preceding backslashes before deciding
+    whether a quote toggles the in-string state; a dead counter drops every
+    frame whose string values contain escaped quotes."""
+    client, received = _receive_frames(monkeypatch, chunks, len(expected))
+    assert received == expected
+    assert client.aborted is False
+
+
+def test_escaped_quote_split_across_recv_chunks(monkeypatch):
+    """A backslash in one chunk and the escaped quote in the next must keep
+    the in-string state across the chunk boundary."""
+    chunks = [
+        b'{"msg_type":"note","text":"a\\',
+        b'"b"}\n{"msg_type":"ping"}\n',
+    ]
+    client, received = _receive_frames(monkeypatch, chunks, 2)
+    assert received == [{"msg_type": "note", "text": 'a"b'}, {"msg_type": "ping"}]
+    assert client.aborted is False
+
+
+@pytest.mark.parametrize(
     "value,expected",
     [
         ('{"value":1,2,"label":"1,2"}', '{"value":1.2,"label":"1,2"}'),

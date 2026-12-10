@@ -5,9 +5,9 @@ name: CI
 
 on:
   push:
-    branches: [ master ]
+    branches: [ master, Tony ]
   pull_request:
-    branches: [ master ]
+    branches: [ master, Tony ]
 
 jobs:
   build:
