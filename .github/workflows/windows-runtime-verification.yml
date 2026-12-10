@@ -2,6 +2,8 @@ name: Windows runtime verification
 
 on:
   workflow_dispatch:
+  push:
+    branches: [Tony-windows-verify-run]
 
 jobs:
   verify:
