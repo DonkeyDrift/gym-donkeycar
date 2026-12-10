@@ -7,6 +7,7 @@ Runs against a locally built donkey_sim.exe started with:
 Image-free (state_obs + img_enc=none) per workspace test discipline:
 no GPU, no JPEG encoding. Exits nonzero on any failed phase.
 """
+
 import sys
 import time
 
@@ -129,13 +130,36 @@ def phase_f_hostile():
     h = env.viewer.handler
     env.reset()
     messages = [
-        {"msg_type": "cam_config", "fov": "90", "fish_eye_x": "0", "fish_eye_y": "0",
-         "img_w": "-100", "img_h": "-100", "img_d": "3", "img_enc": "none",
-         "offset_x": "0", "offset_y": "0", "offset_z": "0", "rot_x": "0", "rot_y": "0", "rot_z": "0"},
+        {
+            "msg_type": "cam_config",
+            "fov": "90",
+            "fish_eye_x": "0",
+            "fish_eye_y": "0",
+            "img_w": "-100",
+            "img_h": "-100",
+            "img_d": "3",
+            "img_enc": "none",
+            "offset_x": "0",
+            "offset_y": "0",
+            "offset_z": "0",
+            "rot_x": "0",
+            "rot_y": "0",
+            "rot_z": "0",
+        },
         {"msg_type": "car_config", "ctl_step_ms": "50"},
-        {"msg_type": "lidar_config", "degPerSweepInc": "0", "degAngDown": "0", "degAngDelta": "-1",
-         "numSweepsLevels": "1", "maxRange": "nan", "noise": "inf",
-         "offset_x": "0", "offset_y": "0.5", "offset_z": "0.5", "rot_x": "0"},
+        {
+            "msg_type": "lidar_config",
+            "degPerSweepInc": "0",
+            "degAngDown": "0",
+            "degAngDelta": "-1",
+            "numSweepsLevels": "1",
+            "maxRange": "nan",
+            "noise": "inf",
+            "offset_x": "0",
+            "offset_y": "0.5",
+            "offset_z": "0.5",
+            "rot_x": "0",
+        },
     ]
     for bad in messages:
         h.blocking_send(bad)
