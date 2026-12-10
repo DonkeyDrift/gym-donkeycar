@@ -18,7 +18,14 @@ jobs:
       - name: Download verification sim build (draft release)
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: gh release download win-verify-20261210 --repo DonkeyDrift/gym-donkeycar --pattern "DonkeySimWin.zip"
+        shell: pwsh
+        run: |
+          # gh release download 对 draft release 不可见,改用 API 按 tag 取资产
+          $asset = gh api repos/DonkeyDrift/gym-donkeycar/releases --jq `
+            '.[] | select(.tag_name=="win-verify-20261210") | .assets[] | select(.name=="DonkeySimWin.zip") | .url'
+          if (-not $asset) { throw "draft release asset not found" }
+          gh api $asset -H "Accept: application/octet-stream" > DonkeySimWin.zip
+          (Get-Item DonkeySimWin.zip).Length
 
       - name: Unzip sim
         shell: pwsh
