@@ -19,6 +19,9 @@ on:
 
 jobs:
   deeptest:
+    # GITHUB_TOKEN 默认只读时 releases 列表不含草稿;写权限才能按 tag 取到草稿资产
+    permissions:
+      contents: write
     runs-on: windows-latest
     timeout-minutes: 30
 
