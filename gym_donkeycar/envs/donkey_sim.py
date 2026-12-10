@@ -236,8 +236,11 @@ class DonkeyUnitySimHandler(IMesgHandler):
         self.raise_on_stale = conf.get("raise_on_stale", False)
         # exit_scene 触发的断连允许一次性自动重连(场景切换会销毁 sim 端连接);
         # 重连窗口默认 15s,短于场景加载+端口重绑时间会放弃并保持断连状态。
-        self._reconnect_after_exit = False
-        self.scene_switch_reconnect_timeout = 15.0
+        # exit_scene 恢复窗口:场景切换(menu↔track)会两次销毁连接,仅一次重连
+        # 不够——恢复窗口内每次断连都重试,car_loaded 到达即结束窗口。
+        self._scene_switch_recovering = False
+        self._scene_switch_deadline = 0.0
+        self.scene_switch_reconnect_timeout = 30.0
         self.done_on_stuck = conf.get("done_on_stuck", True)
         self.stuck_time_thresh = conf.get("stuck_time_thresh", 2.5)
         # 单因子奖励修复(P3):非截断终止统一扣固定值。默认 0=关闭=旧行为,
@@ -358,8 +361,7 @@ class DonkeyUnitySimHandler(IMesgHandler):
         # exit_scene 会触发 sim 端场景切换,menu→track 时客户端模板随旧场景
         # 销毁、TCP 连接被关闭(2026-12-10 实机复现):仅对主动发过 exit_scene
         # 的断连做一次性自动重连,其余断连维持现有终止语义。
-        if self._reconnect_after_exit and client is not None:
-            self._reconnect_after_exit = False
+        if self._scene_switch_recovering and client is not None and time.monotonic() < self._scene_switch_deadline:
             threading.Thread(
                 target=self._reconnect_worker,
                 args=(client,),
@@ -368,16 +370,17 @@ class DonkeyUnitySimHandler(IMesgHandler):
             ).start()
 
     def _reconnect_worker(self, client: "SimClient") -> None:
-        deadline = time.monotonic() + self.scene_switch_reconnect_timeout
-        while time.monotonic() < deadline:
+        while self._scene_switch_recovering and time.monotonic() < self._scene_switch_deadline:
             try:
                 client.connect()
                 logger.info("reconnected after scene switch")
+                # 连接成功即返回;若又被下一次场景切换断开,on_abort 会再次调度。
                 return
             except Exception as exc:  # noqa: BLE001 - 重连窗口内连接被拒/未监听属预期
                 logger.warning("reconnect after scene switch failed: %s", exc)
                 time.sleep(0.5)
-        logger.error("gave up reconnecting after scene switch")
+        if self._scene_switch_recovering:
+            logger.error("gave up reconnecting after scene switch")
 
     def on_need_car_config(self, message: Dict[str, Any]) -> None:
         logger.info("on need car config")
@@ -1141,6 +1144,8 @@ class DonkeyUnitySimHandler(IMesgHandler):
     def on_car_loaded(self, message: Dict[str, Any]) -> None:
         logger.debug("car loaded")
         self.loaded = True
+        # 场景切换恢复完成:车已加载、遥测恢复,结束重连窗口。
+        self._scene_switch_recovering = False
         # Enable hand brake, so the car doesn't move
         self.send_control(0, 0, 1.0)
         self.on_need_car_config({})
@@ -1201,9 +1206,12 @@ class DonkeyUnitySimHandler(IMesgHandler):
         self.queue_message(msg)
 
     def send_exit_scene(self) -> None:
-        # exit_scene 之后 sim 端会做 menu→track 场景切换并销毁旧连接,
-        # 提前标记:本次断连按预期处理并自动重连一次(见 on_abort)。
-        self._reconnect_after_exit = True
+        # exit_scene 之后 sim 端会做 menu↔track 两次场景切换、各销毁一次连接:
+        # 打开恢复窗口,期间每次断连都自动重连,car_loaded 到达即结束(见
+        # on_abort/on_car_loaded)。2026-12-10 Windows runner 实测单次重连
+        # 落在菜单场景后再次被切场景断开,必须允许重复重连。
+        self._scene_switch_recovering = True
+        self._scene_switch_deadline = time.monotonic() + self.scene_switch_reconnect_timeout
         msg = {"msg_type": "exit_scene"}
         self.queue_message(msg)
 

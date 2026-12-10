@@ -680,12 +680,16 @@ def test_default_cam_resolution_sends_no_cam_config():
 
 
 class _FakeClient:
-    """Minimal SimClient double recording stop/connect calls."""
+    """Minimal SimClient double recording stop/connect calls.
+
+    ``on_connect_cb`` mirrors the real SDClient.connect -> handler.on_connect
+    path that restores ``handler.client`` after a successful reconnect."""
 
     def __init__(self):
         self.stopped = 0
         self.connected = 0
         self.connect_error = None
+        self.on_connect_cb = None
 
     def stop(self):
         self.stopped += 1
@@ -694,15 +698,21 @@ class _FakeClient:
         self.connected += 1
         if self.connect_error is not None:
             raise self.connect_error
+        if self.on_connect_cb is not None:
+            self.on_connect_cb(self)
 
     def queue_message(self, message):
         pass
 
+    def send_now(self, message):
+        pass
 
-def test_abort_after_exit_scene_reconnects_once():
-    """exit_scene destroys the sim-side connection on scene switch; the client
-    must reconnect once so the env keeps working (bundled gym_test.py calls
-    exit_scene before simulating)."""
+
+def test_abort_after_exit_scene_reconnects_until_car_loaded():
+    """exit_scene destroys the sim-side connection on scene switches (twice:
+    menu and back); the client must reconnect repeatedly inside the recovery
+    window until a car_loaded ends it (bundled gym_test.py calls exit_scene
+    before simulating)."""
     handler = DonkeyUnitySimHandler(
         {
             "level": "generated_track",
@@ -711,22 +721,38 @@ def test_abort_after_exit_scene_reconnects_once():
             "log_level": logging.CRITICAL,
         }
     )
-    handler.scene_switch_reconnect_timeout = 1.0
+    handler.scene_switch_reconnect_timeout = 2.0
     client = _FakeClient()
+    client.on_connect_cb = lambda c: setattr(handler, "client", c)
     handler.client = client
 
     handler.send_exit_scene()
-    assert handler._reconnect_after_exit is True
+    assert handler._scene_switch_recovering is True
 
+    # first scene switch disconnects us
     handler.on_abort({"msg_type": "aborted"})
-
     deadline = time.monotonic() + 3.0
     while client.connected < 1 and time.monotonic() < deadline:
         time.sleep(0.02)
-
     assert client.connected == 1
-    assert client.stopped == 1
-    assert handler._reconnect_after_exit is False
+    assert handler._scene_switch_recovering is True  # window stays open
+
+    # second scene switch disconnects us again; reconnect must fire again
+    handler.on_abort({"msg_type": "aborted"})
+    deadline = time.monotonic() + 3.0
+    while client.connected < 2 and time.monotonic() < deadline:
+        time.sleep(0.02)
+    assert client.connected == 2
+
+    # the final scene delivers car_loaded: recovery window ends
+    handler.on_car_loaded({"msg_type": "car_loaded"})
+    assert handler._scene_switch_recovering is False
+
+    # a later plain abort does not reconnect
+    handler.on_abort({"msg_type": "aborted"})
+    time.sleep(0.3)
+    assert client.connected == 2
+    assert client.stopped == 3
 
 
 def test_abort_without_exit_scene_does_not_reconnect():
@@ -768,6 +794,7 @@ def test_scene_reconnect_retries_until_deadline():
 
     assert client.connected >= 1
     assert handler.client is None  # never reconnected; session stays terminated
+    assert handler._scene_switch_recovering is True  # deadline passed, no more retries
 
 
 def test_no_progress_sparse_stationary_observations_terminate():
