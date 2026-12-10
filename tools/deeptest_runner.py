@@ -109,10 +109,14 @@ def phase_menu():
     env.viewer.exit_scene()
     h = env.viewer.handler
     ok = False
+    saw_disconnect = False
     deadline = time.monotonic() + 90
     while time.monotonic() < deadline:
         time.sleep(0.5)
-        if env.viewer.client.is_connected() and h.loaded and h.frame_id > pre:
+        connected = env.viewer.client.is_connected()
+        if not connected:
+            saw_disconnect = True
+        if saw_disconnect and connected and h.loaded and h.frame_id > pre:
             ok = True
             break
     print("  E: recovered with new telemetry=%s (frame %s->%s)" % (ok, pre, h.frame_id), flush=True)
