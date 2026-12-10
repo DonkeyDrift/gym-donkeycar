@@ -41,7 +41,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           New-Item -ItemType Directory -Force -Path package | Out-Null
-          gh release download "${{ inputs.release_tag }}" `
+          gh release download "${{ inputs.release_tag || 'win-deeptest' }}" `
             --repo DonkeyDrift/gym-donkeycar `
             --pattern "DonkeySimWin.zip" `
             --dir package
