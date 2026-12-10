@@ -4,6 +4,8 @@ name: Windows deep test
 # 经草稿 release 传入，在 GitHub Windows runner 上跑六阶段协议深测
 # （-batchmode -nographics，无相机状态量模式；图像路径需 GPU 机器另行验证）。
 on:
+  push:
+    branches: [Tony-windows-deep-test-run]
   workflow_dispatch:
     inputs:
       release_tag:
