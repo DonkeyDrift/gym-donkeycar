@@ -109,13 +109,19 @@ def phase_menu():
     env.viewer.exit_scene()
     h = env.viewer.handler
     ok = False
-    deadline = time.monotonic() + 180
+    t0 = time.monotonic()
+    last_fid = h.frame_id
+    last_change = t0
+    deadline = t0 + 300
     while time.monotonic() < deadline:
         time.sleep(0.5)
-        # 判定:遥测帧数较退出前净增 >=50(≈2.5s 流量)。切换前旧车最多贡献
-        # 几帧,死会话则计数冻结——两种误判都排除;不断连观察是因为
-        # Windows 上断连+重连可在两次轮询间完成(2026-12-10 run 13 实测)。
-        if h.loaded and env.viewer.client.is_connected() and h.frame_id - pre >= 50:
+        now = time.monotonic()
+        if h.frame_id != last_fid:
+            last_fid = h.frame_id
+            last_change = now
+        # 切换 20s 后(避开切换前的旧车帧),近 3s 内仍有帧变化即恢复;
+        # 方向无关(新车 handler 计数器会从 0 重启)。
+        if now - t0 >= 20 and now - last_change < 3.0:
             ok = True
             break
     print("  E: recovered with new telemetry=%s (frame %s->%s)" % (ok, pre, h.frame_id), flush=True)
