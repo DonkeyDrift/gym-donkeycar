@@ -109,21 +109,15 @@ def phase_menu():
     env.viewer.exit_scene()
     h = env.viewer.handler
     ok = False
-    saw_disconnect = False
-    deadline = time.monotonic() + 90
+    deadline = time.monotonic() + 180
     while time.monotonic() < deadline:
         time.sleep(0.5)
-        connected = env.viewer.client.is_connected()
-        if not connected:
-            saw_disconnect = True
-        if saw_disconnect and connected and h.loaded:
-            # 场景往返后新车 handler 的 frame_id 从 0 重新计数,不能用 >pre
-            # 判定;改为「重连后观测到任何新遥测(frame_id 变化)」。
-            fid0 = h.frame_id
-            time.sleep(2.0)
-            if h.frame_id != fid0:
-                ok = True
-                break
+        # 判定:遥测帧数较退出前净增 >=50(≈2.5s 流量)。切换前旧车最多贡献
+        # 几帧,死会话则计数冻结——两种误判都排除;不断连观察是因为
+        # Windows 上断连+重连可在两次轮询间完成(2026-12-10 run 13 实测)。
+        if h.loaded and env.viewer.client.is_connected() and h.frame_id - pre >= 50:
+            ok = True
+            break
     print("  E: recovered with new telemetry=%s (frame %s->%s)" % (ok, pre, h.frame_id), flush=True)
     if ok:
         last = h.frame_id
