@@ -240,6 +240,7 @@ class DonkeyUnitySimHandler(IMesgHandler):
         # 不够——恢复窗口内每次断连都重试,car_loaded 到达即结束窗口。
         self._scene_switch_recovering = False
         self._scene_switch_deadline = 0.0
+        self._last_scene_switch_msg = 0.0
         # 恢复窗口 180s:Windows runner 上 menu 场景加载 ~90s(2026-12-10 run 12
         # 实测),load_scene 到 menu→track 第二次断连之间无消息可重置窗口,
         # 30s 会在空档内过期。窗口仅作用于 exit_scene 恢复期,普通断连语义不变。
@@ -381,11 +382,27 @@ class DonkeyUnitySimHandler(IMesgHandler):
                 # 超过固定 30s(Windows runner 实测:menu 加载+load_scene+track
                 # 重载后断连才到),固定期限会在下一跳前过期。
                 self._scene_switch_deadline = time.monotonic() + self.scene_switch_reconnect_timeout
-                # 连接成功即返回;若又被下一次场景切换断开,on_abort 会再次调度。
-                return
             except Exception as exc:  # noqa: BLE001 - 重连窗口内连接被拒/未监听属预期
                 logger.warning("reconnect after scene switch failed: %s", exc)
                 time.sleep(0.5)
+                continue
+
+            # 看门狗:重连可能落在正在卸载场景的服务器上,此后永无消息
+            # (Windows runner 实测:重连成功但 180s 零流量)。15s 无消息则
+            # 主动断开,由下一轮 connect 自愈。
+            last_msg = self._last_scene_switch_msg
+            while self._scene_switch_recovering and time.monotonic() < self._scene_switch_deadline:
+                time.sleep(1.0)
+                if self._last_scene_switch_msg != last_msg:
+                    last_msg = self._last_scene_switch_msg
+                    continue
+                if time.monotonic() - last_msg > 15.0:
+                    logger.warning("scene switch session silent for 15s; forcing reconnect")
+                    try:
+                        client.stop()
+                    except Exception:  # noqa: BLE001 - stop 幂等,异常也继续重连
+                        pass
+                    break
         if self._scene_switch_recovering:
             logger.error("gave up reconnecting after scene switch")
 
@@ -638,6 +655,7 @@ class DonkeyUnitySimHandler(IMesgHandler):
         # Windows runner 上 menu 场景加载 ~90s,仅靠「重连成功」重置的滑动
         # 窗口会在 menu→track 的第二次断连前过期(2026-12-10 run 12 实测)。
         if self._scene_switch_recovering and msg_type != "aborted":
+            self._last_scene_switch_msg = time.monotonic()
             self._scene_switch_deadline = time.monotonic() + self.scene_switch_reconnect_timeout
         if msg_type in self.fns:
             self.fns[msg_type](message)
