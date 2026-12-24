@@ -679,6 +679,52 @@ def test_default_cam_resolution_sends_no_cam_config():
     assert not any(message["msg_type"] == "cam_config" for message in sent)
 
 
+def test_nested_cam_config_sends_jpeg_quality():
+    conf = _conf(9091)
+    conf["cam_config"] = {"img_w": 32, "img_h": 24, "jpeg_quality": 80}
+    handler = DonkeyUnitySimHandler(conf)
+    sent = []
+    handler.client = SimpleNamespace(send_now=sent.append)
+
+    with patch("gym_donkeycar.envs.donkey_sim.time.sleep"):
+        handler.send_config(conf)
+
+    camera_messages = [message for message in sent if message["msg_type"] == "cam_config"]
+    assert len(camera_messages) == 1
+    assert int(camera_messages[0]["jpeg_quality"]) == 80
+
+
+def test_nested_cam_config_b_sends_jpeg_quality():
+    conf = _conf(9091)
+    conf["cam_config_b"] = {"img_w": 16, "img_h": 12, "jpeg_quality": 70}
+    handler = DonkeyUnitySimHandler(conf)
+    sent = []
+    handler.client = SimpleNamespace(send_now=sent.append)
+
+    with patch("gym_donkeycar.envs.donkey_sim.time.sleep"):
+        handler.send_config(conf)
+
+    camera_b_messages = [message for message in sent if message["msg_type"] == "cam_config_b"]
+    assert len(camera_b_messages) == 1
+    assert int(camera_b_messages[0]["jpeg_quality"]) == 70
+
+
+def test_nested_jpeg_quality_default_or_zero_omits_key():
+    conf = _conf(9091)
+    conf["cam_config"] = {"jpeg_quality": 0}
+    conf["cam_config_b"] = {}
+    handler = DonkeyUnitySimHandler(conf)
+    sent = []
+    handler.client = SimpleNamespace(send_now=sent.append)
+
+    with patch("gym_donkeycar.envs.donkey_sim.time.sleep"):
+        handler.send_config(conf)
+
+    camera_messages = [message for message in sent if message["msg_type"].startswith("cam_config")]
+    assert camera_messages
+    assert all("jpeg_quality" not in message for message in camera_messages)
+
+
 class _FakeClient:
     """Minimal SimClient double recording stop/connect calls.
 

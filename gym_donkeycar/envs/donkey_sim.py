@@ -516,6 +516,7 @@ class DonkeyUnitySimHandler(IMesgHandler):
                     "rot_y",
                     "rot_z",
                     "fps",
+                    "jpeg_quality",
                 ],
             )
             # cam_resolution 原生映射:客户端缓冲尺寸必须同步给 sim 相机,
@@ -564,6 +565,7 @@ class DonkeyUnitySimHandler(IMesgHandler):
                     "rot_y",
                     "rot_z",
                     "fps",
+                    "jpeg_quality",
                 ],
             )
             height, width, depth = self.camera_img_size
