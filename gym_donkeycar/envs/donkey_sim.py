@@ -129,7 +129,7 @@ class DonkeyUnitySimContoller:
         timeout = self.handler.observe_timeout if strict_timeout else 15.0
         deadline = time.monotonic() + timeout
         try:
-            while not self.handler.loaded:
+            while not (self.handler.loaded and self.handler._config_ready.is_set()):
                 if not self.client.is_connected():
                     raise ConnectionError("simulator disconnected while loading")
                 if time.monotonic() >= deadline:
@@ -222,6 +222,9 @@ class DonkeyUnitySimHandler(IMesgHandler):
         self.conf = conf
         self.SceneToLoad = conf["level"]
         self.loaded = False
+        # loaded 供手刹控制/外部检查在车到达时即置位;初始 send_config 在回调里
+        # 异步继续执行,用独立事件让 wait_until_loaded 等到配置与尺寸就绪。
+        self._config_ready = threading.Event()
         self.max_cte = conf["max_cte"]
         self.timer = FPSTimer()
 
@@ -445,7 +448,11 @@ class DonkeyUnitySimHandler(IMesgHandler):
     def on_need_car_config(self, message: Dict[str, Any]) -> None:
         logger.info("on need car config")
         self.loaded = True
-        self.send_config(self.conf)
+        self._config_ready.clear()
+        try:
+            self.send_config(self.conf)
+        finally:
+            self._config_ready.set()
 
     def on_collision_with_starting_line(self, message: Dict[str, Any]) -> None:
         if self.current_lap_time == 0.0:
