@@ -241,6 +241,8 @@ class DonkeyUnitySimHandler(IMesgHandler):
         self._scene_switch_recovering = False
         self._scene_switch_deadline = 0.0
         self._last_scene_switch_msg = 0.0
+        self._reconnect_worker_lock = threading.Lock()
+        self._reconnect_worker_active = False
         # 恢复窗口 180s:Windows runner 上 menu 场景加载 ~90s(2026-12-10 run 12
         # 实测),load_scene 到 menu→track 第二次断连之间无消息可重置窗口,
         # 30s 会在空档内过期。窗口仅作用于 exit_scene 恢复期,普通断连语义不变。
@@ -366,45 +368,79 @@ class DonkeyUnitySimHandler(IMesgHandler):
         # 销毁、TCP 连接被关闭(2026-12-10 实机复现):仅对主动发过 exit_scene
         # 的断连做一次性自动重连,其余断连维持现有终止语义。
         if self._scene_switch_recovering and client is not None and time.monotonic() < self._scene_switch_deadline:
+            self._start_scene_reconnect_worker(client)
+
+    def _start_scene_reconnect_worker(self, client: "SimClient") -> None:
+        with self._reconnect_worker_lock:
+            if self._reconnect_worker_active:
+                return
+            self._reconnect_worker_active = True
+        try:
             threading.Thread(
                 target=self._reconnect_worker,
                 args=(client,),
                 name="donkey-sim-scene-reconnect",
                 daemon=True,
             ).start()
+        except Exception:
+            with self._reconnect_worker_lock:
+                self._reconnect_worker_active = False
+            logger.warning("failed to start scene reconnect worker", exc_info=True)
 
     def _reconnect_worker(self, client: "SimClient") -> None:
-        while self._scene_switch_recovering and time.monotonic() < self._scene_switch_deadline:
-            try:
-                client.connect()
-                logger.info("reconnected after scene switch")
-                # 滑动窗口:每次成功重连都重置期限。场景往返在慢机器上可能
-                # 超过固定 30s(Windows runner 实测:menu 加载+load_scene+track
-                # 重载后断连才到),固定期限会在下一跳前过期。
-                self._scene_switch_deadline = time.monotonic() + self.scene_switch_reconnect_timeout
-            except Exception as exc:  # noqa: BLE001 - 重连窗口内连接被拒/未监听属预期
-                logger.warning("reconnect after scene switch failed: %s", exc)
-                time.sleep(0.5)
-                continue
-
-            # 看门狗:重连可能落在正在卸载场景的服务器上,此后永无消息
-            # (Windows runner 实测:重连成功但 180s 零流量)。15s 无消息则
-            # 主动断开,由下一轮 connect 自愈。
-            last_msg = self._last_scene_switch_msg
+        try:
             while self._scene_switch_recovering and time.monotonic() < self._scene_switch_deadline:
-                time.sleep(1.0)
-                if self._last_scene_switch_msg != last_msg:
-                    last_msg = self._last_scene_switch_msg
+                try:
+                    client.connect()
+                    logger.info("reconnected after scene switch")
+                    # 滑动窗口:每次成功重连都重置期限。场景往返在慢机器上可能
+                    # 超过固定 30s(Windows runner 实测:menu 加载+load_scene+track
+                    # 重载后断连才到),固定期限会在下一跳前过期。
+                    # 同时重置看门狗基线:此前无消息时 _last_scene_switch_msg
+                    # 仍是 0.0 或上次恢复的旧时间戳,首轮检查就会把刚建立的
+                    # 连接误判成静默 15s 并强杀,造成每秒重连风暴。
+                    self._last_scene_switch_msg = time.monotonic()
+                    self._scene_switch_deadline = self._last_scene_switch_msg + self.scene_switch_reconnect_timeout
+                except Exception as exc:  # noqa: BLE001 - 重连窗口内连接被拒/未监听属预期
+                    logger.warning("reconnect after scene switch failed: %s", exc)
+                    time.sleep(0.5)
                     continue
-                if time.monotonic() - last_msg > 15.0:
-                    logger.warning("scene switch session silent for 15s; forcing reconnect")
-                    try:
-                        client.stop()
-                    except Exception:  # noqa: BLE001 - stop 幂等,异常也继续重连
-                        pass
-                    break
-        if self._scene_switch_recovering:
-            logger.error("gave up reconnecting after scene switch")
+
+                # 看门狗:重连可能落在正在卸载场景的服务器上,此后永无消息
+                # (Windows runner 实测:重连成功但 180s 零流量)。15s 无消息则
+                # 主动断开,由下一轮 connect 自愈。
+                last_msg = self._last_scene_switch_msg
+                while self._scene_switch_recovering and time.monotonic() < self._scene_switch_deadline:
+                    time.sleep(1.0)
+                    if self.client is not client:
+                        # 本轮连接已被下一次场景切换断开;立刻回到外层重连,
+                        # 不依赖新一轮 on_abort 另起 worker 并发操作同一连接。
+                        break
+                    is_connected = getattr(client, "is_connected", None)
+                    if callable(is_connected) and not is_connected():
+                        break
+                    if self._last_scene_switch_msg != last_msg:
+                        last_msg = self._last_scene_switch_msg
+                        continue
+                    if time.monotonic() - last_msg > 15.0:
+                        logger.warning("scene switch session silent for 15s; forcing reconnect")
+                        try:
+                            client.stop()
+                        except Exception:  # noqa: BLE001 - stop 幂等,异常也继续重连
+                            pass
+                        break
+            if self._scene_switch_recovering:
+                logger.error("gave up reconnecting after scene switch")
+        finally:
+            with self._reconnect_worker_lock:
+                self._reconnect_worker_active = False
+                # 退出与新一轮 send_exit_scene/on_abort 的竞态:若新恢复期
+                # 已打开且还没有连接,由本线程补起一个 worker 接续处理。
+                restart = (
+                    self._scene_switch_recovering and self.client is None and time.monotonic() < self._scene_switch_deadline
+                )
+            if restart:
+                self._start_scene_reconnect_worker(client)
 
     def on_need_car_config(self, message: Dict[str, Any]) -> None:
         logger.info("on need car config")

@@ -708,6 +708,21 @@ class _FakeClient:
         pass
 
 
+def _scene_reconnect_workers(baseline_ids=()):
+    return [
+        thread
+        for thread in threading.enumerate()
+        if thread.name == "donkey-sim-scene-reconnect" and thread.is_alive() and thread.ident not in baseline_ids
+    ]
+
+
+def _wait_until(predicate, timeout=3.0):
+    deadline = time.monotonic() + timeout
+    while not predicate() and time.monotonic() < deadline:
+        time.sleep(0.02)
+    return predicate()
+
+
 def test_abort_after_exit_scene_reconnects_until_car_loaded():
     """exit_scene destroys the sim-side connection on scene switches (twice:
     menu and back); the client must reconnect repeatedly inside the recovery
@@ -753,6 +768,73 @@ def test_abort_after_exit_scene_reconnects_until_car_loaded():
     time.sleep(0.3)
     assert client.connected == 2
     assert client.stopped == 3
+
+
+def test_scene_reconnect_watchdog_waits_full_silence_after_fresh_connect():
+    """The 15s silence check must start at connect time, not use the stale
+    initial/previous _last_scene_switch_msg. Before the fix a fresh connection
+    was torn down on the first watchdog tick (~1s), causing a reconnect storm."""
+    handler = DonkeyUnitySimHandler(
+        {
+            "level": "generated_track",
+            "max_cte": 8.0,
+            "cam_resolution": (4, 4, 3),
+            "log_level": logging.CRITICAL,
+        }
+    )
+    handler.scene_switch_reconnect_timeout = 5.0
+    baseline = {thread.ident for thread in threading.enumerate() if thread.name == "donkey-sim-scene-reconnect"}
+    client = _FakeClient()
+    client.on_connect_cb = lambda c: setattr(handler, "client", c)
+    handler.client = client
+
+    handler.send_exit_scene()
+    handler.on_abort({"msg_type": "aborted"})
+    assert _wait_until(lambda: client.connected == 1)
+    assert client.stopped == 1  # the on_abort stop only
+
+    # The watchdog's first tick happens after 1s. With the stale baseline it
+    # forced a stop and reconnected here; a fresh connection must stay up.
+    time.sleep(1.3)
+    try:
+        assert client.connected == 1
+        assert client.stopped == 1
+        assert len(_scene_reconnect_workers(baseline)) <= 1
+    finally:
+        handler._scene_switch_recovering = False
+        assert _wait_until(lambda: not _scene_reconnect_workers(baseline))
+
+
+def test_scene_reconnect_abort_reuses_existing_worker():
+    """A second scene-switch disconnect must not spawn another reconnect
+    worker while one is already running; the existing worker reconnects."""
+    handler = DonkeyUnitySimHandler(
+        {
+            "level": "generated_track",
+            "max_cte": 8.0,
+            "cam_resolution": (4, 4, 3),
+            "log_level": logging.CRITICAL,
+        }
+    )
+    handler.scene_switch_reconnect_timeout = 10.0
+    baseline = {thread.ident for thread in threading.enumerate() if thread.name == "donkey-sim-scene-reconnect"}
+    client = _FakeClient()
+    client.on_connect_cb = lambda c: setattr(handler, "client", c)
+    handler.client = client
+
+    handler.send_exit_scene()
+    handler.on_abort({"msg_type": "aborted"})
+    assert _wait_until(lambda: client.connected == 1)
+
+    handler.on_abort({"msg_type": "aborted"})
+    assert _wait_until(lambda: client.connected == 2)
+
+    try:
+        assert client.stopped == 2  # one per on_abort, no watchdog kill
+        assert len(_scene_reconnect_workers(baseline)) <= 1
+    finally:
+        handler._scene_switch_recovering = False
+        assert _wait_until(lambda: not _scene_reconnect_workers(baseline))
 
 
 def test_abort_without_exit_scene_does_not_reconnect():
