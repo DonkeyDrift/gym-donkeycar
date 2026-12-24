@@ -236,6 +236,43 @@ def test_unterminated_frame_is_bounded(monkeypatch):
 
 
 @pytest.mark.parametrize(
+    "chunks,expected",
+    [
+        (
+            # Escaped quote inside a string value must not close the string.
+            [b'{"msg_type":"note","text":"a\\"b"}\n{"msg_type":"ping"}\n'],
+            [{"msg_type": "note", "text": 'a"b'}, {"msg_type": "ping"}],
+        ),
+        (
+            # An even number of backslashes means the quote is unescaped.
+            [b'{"msg_type":"note","text":"a\\\\b"}\n{"msg_type":"ping"}\n'],
+            [{"msg_type": "note", "text": "a\\b"}, {"msg_type": "ping"}],
+        ),
+    ],
+    ids=["escaped-quote", "even-backslashes"],
+)
+def test_escaped_quotes_inside_strings_keep_frame_boundaries(monkeypatch, chunks, expected):
+    """The framing scanner must count preceding backslashes before deciding
+    whether a quote toggles the in-string state; a dead counter drops every
+    frame whose string values contain escaped quotes."""
+    client, received = _receive_frames(monkeypatch, chunks, len(expected))
+    assert received == expected
+    assert client.aborted is False
+
+
+def test_escaped_quote_split_across_recv_chunks(monkeypatch):
+    """A backslash in one chunk and the escaped quote in the next must keep
+    the in-string state across the chunk boundary."""
+    chunks = [
+        b'{"msg_type":"note","text":"a\\',
+        b'"b"}\n{"msg_type":"ping"}\n',
+    ]
+    client, received = _receive_frames(monkeypatch, chunks, 2)
+    assert received == [{"msg_type": "note", "text": 'a"b'}, {"msg_type": "ping"}]
+    assert client.aborted is False
+
+
+@pytest.mark.parametrize(
     "value,expected",
     [
         ('{"value":1,2,"label":"1,2"}', '{"value":1.2,"label":"1,2"}'),
@@ -245,3 +282,48 @@ def test_unterminated_frame_is_bounded(monkeypatch):
 )
 def test_float_notation_replacement_only_changes_numeric_values(value, expected):
     assert replace_float_notation(value) == expected
+
+
+@pytest.mark.parametrize(
+    "value,expected",
+    [
+        ('{"value": 1,2 , "x": 1}', '{"value": 1.2 , "x": 1}'),
+        ('{"value": 1,2 }', '{"value": 1.2 }'),
+        ('{"a1": 1,2}', '{"a1": 1.2}'),
+        ('{"foo-bar": 1,2}', '{"foo-bar": 1.2}'),
+        ('{"value":1,2e-3}', '{"value":1.2e-3}'),
+        ('{"value":1,2E+3}', '{"value":1.2E+3}'),
+        ('{"value":-0,5}', '{"value":-0.5}'),
+        ('{"arr":[1,2,3],"x":4,5}', '{"arr":[1,2,3],"x":4.5}'),
+    ],
+)
+def test_float_notation_replacement_handles_locale_edge_cases(value, expected):
+    result = replace_float_notation(value)
+    assert result == expected
+    json.loads(result)
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        '{"a":1,"b":2}',
+        '{"a":1, "b":2}',
+        '{"arr":[1,2,3]}',
+        '{"s":"\\"value\\":1,2"}',
+        '{"value":1,"label":"1,2"}',
+    ],
+)
+def test_float_notation_replacement_leaves_valid_json_unchanged(value):
+    assert replace_float_notation(value) == value
+
+
+def test_sd_client_delivers_french_float_frames_with_spaces_and_special_keys(monkeypatch):
+    chunks = [
+        b'{"msg_type":"telemetry","speed": 3,',
+        b'5 ,"a1":-0,25 }\n{"msg_type":"ping","x":1}\n',
+    ]
+
+    client, received = _receive_frames(monkeypatch, chunks, 2)
+
+    assert received == [{"msg_type": "telemetry", "speed": 3.5, "a1": -0.25}, {"msg_type": "ping", "x": 1}]
+    assert client.aborted is False

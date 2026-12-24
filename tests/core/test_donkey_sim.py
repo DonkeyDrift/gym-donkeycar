@@ -10,6 +10,7 @@ the dgym reconnect worker) blocked permanently inside the wait loop.
 """
 
 import base64
+import copy
 import io
 import json
 import logging
@@ -384,6 +385,151 @@ def test_wait_until_loaded_default_timeout_keeps_legacy_fallback():
     assert stopped == []
 
 
+def _controller_with_handler(conf):
+    handler = DonkeyUnitySimHandler(conf)
+    controller = DonkeyUnitySimContoller.__new__(DonkeyUnitySimContoller)
+    controller.handler = handler
+    controller.conf = conf
+    sent = []
+    queued = []
+    client = SimpleNamespace(
+        is_connected=lambda: True,
+        do_process_msgs=True,
+        send_now=sent.append,
+        queue_message=queued.append,
+        stop=lambda: None,
+    )
+    handler.client = client
+    controller.client = client
+    return controller, handler, sent, queued
+
+
+def test_wait_until_loaded_waits_for_initial_config_send_to_finish():
+    conf = _conf(9091)
+    conf["cam_config"] = {"img_w": 8, "img_h": 6}
+    controller, handler, sent, queued = _controller_with_handler(conf)
+
+    original_send_config = handler.send_config
+    entered = threading.Event()
+    release = threading.Event()
+
+    def gated_send_config(cfg):
+        entered.set()
+        release.wait(timeout=5.0)
+        return original_send_config(cfg)
+
+    errors = []
+    wait_errors = []
+
+    def run_loader():
+        try:
+            handler.on_car_loaded({"msg_type": "car_loaded"})
+        except Exception as exc:
+            errors.append(exc)
+
+    def run_waiter():
+        try:
+            controller.wait_until_loaded()
+        except Exception as exc:
+            wait_errors.append(exc)
+
+    with patch.object(handler, "send_config", side_effect=gated_send_config):
+        loader = threading.Thread(target=run_loader, daemon=True)
+        waiter = threading.Thread(target=run_waiter, daemon=True)
+        try:
+            loader.start()
+            assert entered.wait(timeout=2.0)
+            waiter.start()
+            time.sleep(0.2)
+            assert waiter.is_alive(), "wait_until_loaded returned before send_config finished"
+            release.set()
+            waiter.join(timeout=5.0)
+            loader.join(timeout=5.0)
+        finally:
+            release.set()
+            if waiter.is_alive():
+                waiter.join(timeout=2.0)
+            if loader.is_alive():
+                loader.join(timeout=2.0)
+
+    assert errors == []
+    assert wait_errors == []
+    assert not waiter.is_alive() and not loader.is_alive()
+    assert handler.loaded is True
+    assert controller.get_sensor_size() == (6, 8, 3)
+    assert any(m.get("msg_type") == "control" for m in queued)
+    assert any(m.get("msg_type") == "cam_config" for m in sent)
+
+
+def test_sync_wait_until_loaded_sends_step_mode_after_cam_config():
+    conf = _conf(9091)
+    conf["sync_mode"] = True
+    conf["cam_config"] = {"img_w": 8, "img_h": 6}
+    controller, handler, sent, _ = _controller_with_handler(conf)
+
+    original_send_cam = handler.send_cam_config
+    cam_entered = threading.Event()
+    cam_release = threading.Event()
+
+    def gated_send_cam(*args, **kwargs):
+        cam_entered.set()
+        cam_release.wait(timeout=5.0)
+        return original_send_cam(*args, **kwargs)
+
+    errors = []
+    wait_errors = []
+
+    def run_loader():
+        try:
+            handler.on_car_loaded({"msg_type": "car_loaded"})
+        except Exception as exc:
+            errors.append(exc)
+
+    def run_waiter():
+        try:
+            controller.wait_until_loaded()
+        except Exception as exc:
+            wait_errors.append(exc)
+
+    with patch.object(handler, "send_cam_config", side_effect=gated_send_cam):
+        loader = threading.Thread(target=run_loader, daemon=True)
+        waiter = threading.Thread(target=run_waiter, daemon=True)
+        try:
+            loader.start()
+            assert cam_entered.wait(timeout=2.0)
+            waiter.start()
+            time.sleep(0.2)
+            assert waiter.is_alive(), "sync wait_until_loaded sent step_mode before cam_config finished"
+            cam_release.set()
+            waiter.join(timeout=5.0)
+            loader.join(timeout=5.0)
+        finally:
+            cam_release.set()
+            if waiter.is_alive():
+                waiter.join(timeout=2.0)
+            if loader.is_alive():
+                loader.join(timeout=2.0)
+
+    assert errors == []
+    assert wait_errors == []
+    assert not waiter.is_alive() and not loader.is_alive()
+    msg_types = [m["msg_type"] for m in sent]
+    assert "cam_config" in msg_types
+    assert "step_mode" in msg_types
+    assert msg_types.index("cam_config") < msg_types.index("step_mode")
+
+
+def test_on_need_car_config_sets_config_ready_after_send():
+    handler = _handler_with_mock_client()
+    assert not handler._config_ready.is_set()
+
+    with patch("gym_donkeycar.envs.donkey_sim.time.sleep"):
+        handler.on_need_car_config({})
+
+    assert handler.loaded is True
+    assert handler._config_ready.is_set()
+
+
 def test_sync_reset_rejects_missing_client_without_clearing_state():
     handler = _handler_with_mock_client()
     handler.sync_mode = True
@@ -607,6 +753,550 @@ def test_camera_b_frame_is_validated_against_its_own_resolution():
     assert handler.cte == 0.0
 
 
+def test_unconfigured_camera_b_ignores_stray_default_imageb():
+    """A stray default-resolution imageb must not reject the whole telemetry
+    frame when cam_config_b was never sent. The previous guard checked
+    ``camera_img_size_b is None``, which is never true, so the tolerance
+    branch was dead code and every frame was dropped."""
+    conf = _conf(9091)
+    conf["cam_resolution"] = (4, 6, 3)
+    handler = DonkeyUnitySimHandler(conf)
+    sent = []
+    handler.client = SimpleNamespace(
+        is_connected=lambda: True,
+        send_now=sent.append,
+        queue_message=lambda message: None,
+    )
+
+    with patch("gym_donkeycar.envs.donkey_sim.time.sleep"):
+        handler.send_config(conf)
+
+    assert handler.camera_b_configured is False
+
+    frame = json.loads(_telemetry_frame(w=6, h=4).decode())
+    frame["cte"] = 9.0
+    frame["imageb"] = json.loads(_telemetry_frame(w=160, h=120, image_key="imageb").decode())["imageb"]
+
+    handler.on_telemetry(frame)
+
+    assert handler.cte == 9.0
+    assert handler.image_array_b is None
+    _, _, _, info = handler.observe()
+    assert "image_b" not in info
+
+
+def test_cam_resolution_only_conf_sends_matching_cam_config():
+    """A conf that only sets cam_resolution must still send cam_config with
+    the declared img_w/img_h; otherwise the sim keeps its default 120×160 and
+    every frame is rejected by the shape check (obs frozen, no error)."""
+    conf = _conf(9091)  # cam_resolution (24, 32, 3), no cam_config
+    handler = DonkeyUnitySimHandler(conf)
+    sent = []
+    handler.client = SimpleNamespace(
+        is_connected=lambda: True,
+        send_now=sent.append,
+        queue_message=lambda message: None,
+    )
+
+    with patch("gym_donkeycar.envs.donkey_sim.time.sleep"):
+        handler.send_config(conf)
+
+    camera_message = next(message for message in sent if message["msg_type"] == "cam_config")
+    assert int(camera_message["img_w"]) == 32
+    assert int(camera_message["img_h"]) == 24
+
+
+def test_default_cam_resolution_sends_no_cam_config():
+    """The default cam_resolution matches the sim default: no cam_config
+    message is sent, keeping the legacy zero-config behaviour."""
+    conf = _conf(9091)
+    conf["cam_resolution"] = (120, 160, 3)
+    handler = DonkeyUnitySimHandler(conf)
+    sent = []
+    handler.client = SimpleNamespace(
+        is_connected=lambda: True,
+        send_now=sent.append,
+        queue_message=lambda message: None,
+    )
+
+    with patch("gym_donkeycar.envs.donkey_sim.time.sleep"):
+        handler.send_config(conf)
+
+    assert not any(message["msg_type"] == "cam_config" for message in sent)
+
+
+def test_nested_cam_config_sends_jpeg_quality():
+    conf = _conf(9091)
+    conf["cam_config"] = {"img_w": 32, "img_h": 24, "jpeg_quality": 80}
+    handler = DonkeyUnitySimHandler(conf)
+    sent = []
+    handler.client = SimpleNamespace(send_now=sent.append)
+
+    with patch("gym_donkeycar.envs.donkey_sim.time.sleep"):
+        handler.send_config(conf)
+
+    camera_messages = [message for message in sent if message["msg_type"] == "cam_config"]
+    assert len(camera_messages) == 1
+    assert int(camera_messages[0]["jpeg_quality"]) == 80
+
+
+def test_nested_cam_config_b_sends_jpeg_quality():
+    conf = _conf(9091)
+    conf["cam_config_b"] = {"img_w": 16, "img_h": 12, "jpeg_quality": 70}
+    handler = DonkeyUnitySimHandler(conf)
+    sent = []
+    handler.client = SimpleNamespace(send_now=sent.append)
+
+    with patch("gym_donkeycar.envs.donkey_sim.time.sleep"):
+        handler.send_config(conf)
+
+    camera_b_messages = [message for message in sent if message["msg_type"] == "cam_config_b"]
+    assert len(camera_b_messages) == 1
+    assert int(camera_b_messages[0]["jpeg_quality"]) == 70
+
+
+def test_nested_jpeg_quality_default_or_zero_omits_key():
+    conf = _conf(9091)
+    conf["cam_config"] = {"jpeg_quality": 0}
+    conf["cam_config_b"] = {}
+    handler = DonkeyUnitySimHandler(conf)
+    sent = []
+    handler.client = SimpleNamespace(send_now=sent.append)
+
+    with patch("gym_donkeycar.envs.donkey_sim.time.sleep"):
+        handler.send_config(conf)
+
+    camera_messages = [message for message in sent if message["msg_type"].startswith("cam_config")]
+    assert camera_messages
+    assert all("jpeg_quality" not in message for message in camera_messages)
+
+
+def _send_config_recording(conf):
+    handler = DonkeyUnitySimHandler(conf)
+    sent = []
+    handler.client = SimpleNamespace(send_now=sent.append)
+    with patch("gym_donkeycar.envs.donkey_sim.time.sleep"):
+        handler.send_config(conf)
+    return handler, sent
+
+
+def test_send_config_merges_flat_camera_keys_without_duplicate_or_override(caplog):
+    conf = _conf(9091)
+    conf["cam_config"] = {"img_enc": "none", "img_w": 32, "img_h": 24, "fov": 90}
+    conf["jpeg_quality"] = 80
+    conf["fov"] = 60
+    conf["fps"] = 30
+
+    with caplog.at_level(logging.WARNING, logger="gym_donkeycar.envs.donkey_sim"):
+        _, sent = _send_config_recording(conf)
+
+    camera_messages = [message for message in sent if message["msg_type"] == "cam_config"]
+    assert len(camera_messages) == 1
+    message = camera_messages[0]
+    assert message["img_enc"] == "none"
+    assert int(message["fov"]) == 90
+    assert message["jpeg_quality"] == "80"
+    assert message["fps"] == "30"
+    assert not any("deprecated" in record.getMessage() for record in caplog.records)
+
+
+def test_send_config_merges_lidar_config_preserving_nested_geometry():
+    conf = _conf(9091)
+    conf["cam_resolution"] = (120, 160, 3)
+    conf["lidar_config"] = {"deg_per_sweep_inc": 1.0, "num_sweeps_levels": 4}
+    conf["noise"] = 0.1
+
+    handler, sent = _send_config_recording(conf)
+
+    lidar_messages = [message for message in sent if message["msg_type"] == "lidar_config"]
+    assert len(lidar_messages) == 1
+    message = lidar_messages[0]
+    assert float(message["degPerSweepInc"]) == 1.0
+    assert int(message["numSweepsLevels"]) == 4
+    assert float(message["noise"]) == 0.1
+    assert handler.lidar_deg_per_sweep_inc == 1.0
+    assert handler.lidar_num_sweep_levels == 4
+
+
+def test_send_config_does_not_mutate_caller_conf():
+    conf = _conf(9091)
+    snapshot = copy.deepcopy(conf)
+
+    _send_config_recording(conf)
+
+    assert conf == snapshot
+    assert "cam_config" not in conf
+
+
+def test_send_config_re_reads_updated_cam_resolution():
+    conf = _conf(9091)
+    handler = DonkeyUnitySimHandler(conf)
+    sent = []
+    handler.client = SimpleNamespace(send_now=sent.append)
+    with patch("gym_donkeycar.envs.donkey_sim.time.sleep"):
+        handler.send_config(conf)
+        conf["cam_resolution"] = (48, 64, 3)
+        sent.clear()
+        handler.send_config(conf)
+
+    assert handler.camera_img_size == (48, 64, 3)
+    assert handler.image_array.shape == (48, 64, 3)
+    camera_messages = [message for message in sent if message["msg_type"] == "cam_config"]
+    assert len(camera_messages) == 1
+    assert int(camera_messages[0]["img_w"]) == 64
+    assert int(camera_messages[0]["img_h"]) == 48
+
+
+def test_flat_cam_size_overrides_sync_local_observation_and_accept_frames():
+    conf = _conf(9091)
+    conf["cam_resolution"] = (120, 160, 3)
+    conf["img_w"] = 8
+    conf["img_h"] = 6
+
+    handler, sent = _send_config_recording(conf)
+
+    camera_messages = [message for message in sent if message["msg_type"] == "cam_config"]
+    assert len(camera_messages) == 1
+    assert int(camera_messages[0]["img_w"]) == 8
+    assert int(camera_messages[0]["img_h"]) == 6
+    assert handler.camera_img_size == (6, 8, 3)
+
+    handler.on_telemetry(json.loads(_telemetry_frame(w=8, h=6).decode()))
+    assert handler.steps_since_reset == 1
+
+
+def test_send_config_car_config_merges_without_double_send():
+    conf = _conf(9091)
+    conf["body_style"] = "donkey"
+    conf["body_rgb"] = (1, 2, 3)
+    conf["car_name"] = "top"
+    conf["font_size"] = 50
+    conf["car_config"] = {"body_style": "f1", "body_rgb": (9, 9, 9), "car_name": "nested", "font_size": 80}
+
+    _, sent = _send_config_recording(conf)
+
+    car_messages = [message for message in sent if message["msg_type"] == "car_config"]
+    assert len(car_messages) == 1
+    message = car_messages[0]
+    assert message["body_style"] == "f1"
+    assert message["car_name"] == "nested"
+    assert message["font_size"] == "80"
+
+
+@pytest.mark.parametrize("key", ["cam_config", "cam_config_b", "car_config"])
+@pytest.mark.parametrize("bad_value", [None, [], "invalid", 42])
+def test_send_config_rejects_non_mapping_subconfigs_before_any_send(key, bad_value):
+    conf = _conf(9091)
+    conf["body_style"] = "donkey"
+    conf[key] = bad_value
+    handler = DonkeyUnitySimHandler(conf)
+    sent = []
+    handler.client = SimpleNamespace(send_now=sent.append)
+
+    with patch("gym_donkeycar.envs.donkey_sim.time.sleep"), pytest.raises(ValueError, match="mapping"):
+        handler.send_config(conf)
+
+    assert sent == []
+
+
+def test_send_config_rejects_flat_invalid_lidar_geometry_before_any_send():
+    conf = _conf(9091)
+    conf["body_style"] = "donkey"
+    conf["deg_per_sweep_inc"] = 0.0
+    handler = DonkeyUnitySimHandler(conf)
+    sent = []
+    handler.client = SimpleNamespace(send_now=sent.append)
+
+    with patch("gym_donkeycar.envs.donkey_sim.time.sleep"), pytest.raises(ValueError, match="lidar|sweep"):
+        handler.send_config(conf)
+
+    assert sent == []
+
+
+def _car_recording_handler():
+    handler = DonkeyUnitySimHandler(_conf(9091))
+    sent = []
+    handler.client = SimpleNamespace(send_now=sent.append)
+    return handler, sent
+
+
+def test_car_config_zero_values_disable_quantized_control_and_deadman():
+    handler, sent = _car_recording_handler()
+
+    with patch("gym_donkeycar.envs.donkey_sim.time.sleep"):
+        handler.set_car_config({"ctl_step_ms": 0})
+        handler.set_car_config({"control_timeout_ms": 0})
+
+    car_messages = [message for message in sent if message["msg_type"] == "car_config"]
+    assert len(car_messages) == 2
+    assert car_messages[0]["ctl_step_ms"] == "0"
+    assert float(car_messages[1]["control_timeout_ms"]) == 0.0
+
+
+def test_car_config_forwards_control_timeout_rl_mode_and_observe_player():
+    handler, sent = _car_recording_handler()
+
+    with patch("gym_donkeycar.envs.donkey_sim.time.sleep"):
+        handler.set_car_config({"control_timeout_ms": 250, "rl_mode": 1, "observe_player": 1})
+
+    car_messages = [message for message in sent if message["msg_type"] == "car_config"]
+    assert len(car_messages) == 1
+    message = car_messages[0]
+    assert float(message["control_timeout_ms"]) == 250.0
+    assert int(message["rl_mode"]) == 1
+    assert int(message["observe_player"]) == 1
+    for key in ("body_style", "body_r", "body_g", "body_b", "car_name", "font_size"):
+        assert isinstance(message[key], str)
+
+
+def test_send_car_config_omits_optional_switches_by_default():
+    handler, sent = _car_recording_handler()
+
+    with patch("gym_donkeycar.envs.donkey_sim.time.sleep"):
+        handler.send_car_config()
+
+    car_messages = [message for message in sent if message["msg_type"] == "car_config"]
+    assert len(car_messages) == 1
+    for key in ("ctl_step_ms", "control_timeout_ms", "rl_mode", "observe_player"):
+        assert key not in car_messages[0]
+
+
+def test_set_car_config_partial_body_keys_use_defaults():
+    handler, sent = _car_recording_handler()
+
+    with patch("gym_donkeycar.envs.donkey_sim.time.sleep"):
+        handler.set_car_config({"body_style": "f1"})
+
+    car_messages = [message for message in sent if message["msg_type"] == "car_config"]
+    assert len(car_messages) == 1
+    message = car_messages[0]
+    assert message["body_style"] == "f1"
+    assert (message["body_r"], message["body_g"], message["body_b"]) == ("255", "255", "255")
+    assert message["car_name"] == "car"
+    assert message["font_size"] == "100"
+
+
+def test_set_car_config_ignores_non_car_keys():
+    handler, sent = _car_recording_handler()
+
+    handler.set_car_config({"noise": 0.5, "cam_config": {"fps": 30}})
+
+    assert sent == []
+
+
+def test_send_config_merges_control_timeout_with_partial_nested_car_config():
+    conf = _conf(9091)
+    conf["control_timeout_ms"] = 300
+    conf["car_config"] = {"body_style": "f1"}
+
+    _, sent = _send_config_recording(conf)
+
+    car_messages = [message for message in sent if message["msg_type"] == "car_config"]
+    assert len(car_messages) == 1
+    assert car_messages[0]["body_style"] == "f1"
+    assert float(car_messages[0]["control_timeout_ms"]) == 300.0
+
+
+class _FakeClient:
+    """Minimal SimClient double recording stop/connect calls.
+
+    ``on_connect_cb`` mirrors the real SDClient.connect -> handler.on_connect
+    path that restores ``handler.client`` after a successful reconnect."""
+
+    def __init__(self):
+        self.stopped = 0
+        self.connected = 0
+        self.connect_error = None
+        self.on_connect_cb = None
+
+    def stop(self):
+        self.stopped += 1
+
+    def connect(self):
+        self.connected += 1
+        if self.connect_error is not None:
+            raise self.connect_error
+        if self.on_connect_cb is not None:
+            self.on_connect_cb(self)
+
+    def queue_message(self, message):
+        pass
+
+    def send_now(self, message):
+        pass
+
+
+def _scene_reconnect_workers(baseline_ids=()):
+    return [
+        thread
+        for thread in threading.enumerate()
+        if thread.name == "donkey-sim-scene-reconnect" and thread.is_alive() and thread.ident not in baseline_ids
+    ]
+
+
+def _wait_until(predicate, timeout=3.0):
+    deadline = time.monotonic() + timeout
+    while not predicate() and time.monotonic() < deadline:
+        time.sleep(0.02)
+    return predicate()
+
+
+def test_abort_after_exit_scene_reconnects_until_car_loaded():
+    """exit_scene destroys the sim-side connection on scene switches (twice:
+    menu and back); the client must reconnect repeatedly inside the recovery
+    window until a car_loaded ends it (bundled gym_test.py calls exit_scene
+    before simulating)."""
+    handler = DonkeyUnitySimHandler(
+        {
+            "level": "generated_track",
+            "max_cte": 8.0,
+            "cam_resolution": (4, 4, 3),
+            "log_level": logging.CRITICAL,
+        }
+    )
+    handler.scene_switch_reconnect_timeout = 2.0
+    client = _FakeClient()
+    client.on_connect_cb = lambda c: setattr(handler, "client", c)
+    handler.client = client
+
+    handler.send_exit_scene()
+    assert handler._scene_switch_recovering is True
+
+    # first scene switch disconnects us
+    handler.on_abort({"msg_type": "aborted"})
+    deadline = time.monotonic() + 3.0
+    while client.connected < 1 and time.monotonic() < deadline:
+        time.sleep(0.02)
+    assert client.connected == 1
+    assert handler._scene_switch_recovering is True  # window stays open
+
+    # second scene switch disconnects us again; reconnect must fire again
+    handler.on_abort({"msg_type": "aborted"})
+    deadline = time.monotonic() + 3.0
+    while client.connected < 2 and time.monotonic() < deadline:
+        time.sleep(0.02)
+    assert client.connected == 2
+
+    # the final scene delivers car_loaded: recovery window ends
+    handler.on_car_loaded({"msg_type": "car_loaded"})
+    assert handler._scene_switch_recovering is False
+
+    # a later plain abort does not reconnect
+    handler.on_abort({"msg_type": "aborted"})
+    time.sleep(0.3)
+    assert client.connected == 2
+    assert client.stopped == 3
+
+
+def test_scene_reconnect_watchdog_waits_full_silence_after_fresh_connect():
+    """The 15s silence check must start at connect time, not use the stale
+    initial/previous _last_scene_switch_msg. Before the fix a fresh connection
+    was torn down on the first watchdog tick (~1s), causing a reconnect storm."""
+    handler = DonkeyUnitySimHandler(
+        {
+            "level": "generated_track",
+            "max_cte": 8.0,
+            "cam_resolution": (4, 4, 3),
+            "log_level": logging.CRITICAL,
+        }
+    )
+    handler.scene_switch_reconnect_timeout = 5.0
+    baseline = {thread.ident for thread in threading.enumerate() if thread.name == "donkey-sim-scene-reconnect"}
+    client = _FakeClient()
+    client.on_connect_cb = lambda c: setattr(handler, "client", c)
+    handler.client = client
+
+    handler.send_exit_scene()
+    handler.on_abort({"msg_type": "aborted"})
+    assert _wait_until(lambda: client.connected == 1)
+    assert client.stopped == 1  # the on_abort stop only
+
+    # The watchdog's first tick happens after 1s. With the stale baseline it
+    # forced a stop and reconnected here; a fresh connection must stay up.
+    time.sleep(1.3)
+    try:
+        assert client.connected == 1
+        assert client.stopped == 1
+        assert len(_scene_reconnect_workers(baseline)) <= 1
+    finally:
+        handler._scene_switch_recovering = False
+        assert _wait_until(lambda: not _scene_reconnect_workers(baseline))
+
+
+def test_scene_reconnect_abort_reuses_existing_worker():
+    """A second scene-switch disconnect must not spawn another reconnect
+    worker while one is already running; the existing worker reconnects."""
+    handler = DonkeyUnitySimHandler(
+        {
+            "level": "generated_track",
+            "max_cte": 8.0,
+            "cam_resolution": (4, 4, 3),
+            "log_level": logging.CRITICAL,
+        }
+    )
+    handler.scene_switch_reconnect_timeout = 10.0
+    baseline = {thread.ident for thread in threading.enumerate() if thread.name == "donkey-sim-scene-reconnect"}
+    client = _FakeClient()
+    client.on_connect_cb = lambda c: setattr(handler, "client", c)
+    handler.client = client
+
+    handler.send_exit_scene()
+    handler.on_abort({"msg_type": "aborted"})
+    assert _wait_until(lambda: client.connected == 1)
+
+    handler.on_abort({"msg_type": "aborted"})
+    assert _wait_until(lambda: client.connected == 2)
+
+    try:
+        assert client.stopped == 2  # one per on_abort, no watchdog kill
+        assert len(_scene_reconnect_workers(baseline)) <= 1
+    finally:
+        handler._scene_switch_recovering = False
+        assert _wait_until(lambda: not _scene_reconnect_workers(baseline))
+
+
+def test_abort_without_exit_scene_does_not_reconnect():
+    handler = DonkeyUnitySimHandler(
+        {
+            "level": "generated_track",
+            "max_cte": 8.0,
+            "cam_resolution": (4, 4, 3),
+            "log_level": logging.CRITICAL,
+        }
+    )
+    client = _FakeClient()
+    handler.client = client
+
+    handler.on_abort({"msg_type": "aborted"})
+    time.sleep(0.2)
+
+    assert client.connected == 0
+    assert client.stopped == 1
+
+
+def test_scene_reconnect_retries_until_deadline():
+    handler = DonkeyUnitySimHandler(
+        {
+            "level": "generated_track",
+            "max_cte": 8.0,
+            "cam_resolution": (4, 4, 3),
+            "log_level": logging.CRITICAL,
+        }
+    )
+    handler.scene_switch_reconnect_timeout = 0.3
+    client = _FakeClient()
+    client.connect_error = ConnectionError("scene still loading")
+    handler.client = client
+
+    handler.send_exit_scene()
+    handler.on_abort({"msg_type": "aborted"})
+    time.sleep(0.8)
+
+    assert client.connected >= 1
+    assert handler.client is None  # never reconnected; session stays terminated
+    assert handler._scene_switch_recovering is True  # deadline passed, no more retries
+
+
 def test_no_progress_sparse_stationary_observations_terminate():
     handler = _handler_with_mock_client()
     handler.no_progress_timeout = 10.0
@@ -617,6 +1307,24 @@ def test_no_progress_sparse_stationary_observations_terminate():
     ):
         assert handler._check_no_progress() is False
         assert handler._check_no_progress() is True
+
+
+def test_no_progress_small_timeout_waits_for_the_configured_window():
+    """Regression: a fixed 0.25 s slack made the threshold negative for small
+    timeouts, terminating on the second telemetry sample. The slack now
+    scales with the observed inter-sample interval, so a 0.1 s window needs
+    roughly 0.1 s of samples at 20 Hz telemetry."""
+    handler = _handler_with_mock_client()
+    handler.no_progress_timeout = 0.1
+    handler.no_progress_dist = 1.0
+
+    clocks = iter([0.0, 0.05, 0.10, 0.15])
+    with patch("gym_donkeycar.envs.donkey_sim.time.monotonic", side_effect=lambda: next(clocks)), patch(
+        "gym_donkeycar.envs.donkey_sim.time.time", side_effect=AssertionError("wall clock must not be used")
+    ):
+        assert handler._check_no_progress() is False  # seed the window anchor
+        assert handler._check_no_progress() is False  # t=0.05: window not yet elapsed
+        assert handler._check_no_progress() is True  # t=0.10: full window, no movement
 
     assert handler.over is True
 

@@ -275,7 +275,6 @@ def test_incompatible_image_is_rejected_without_replacing_buffer(monkeypatch, re
     "action",
     [
         np.array([0.1]),
-        np.array([0.1, 0.2, 0.3]),
         np.array([[0.1], [0.2]]),
         np.array([float("nan"), 0.2]),
         np.array([0.1, float("inf")]),
@@ -305,7 +304,15 @@ def test_take_action_rejects_invalid_actions_before_state_or_queue_changes(actio
         np.testing.assert_array_equal(actual, expected)
 
 
-def test_take_action_accepts_exactly_two_in_bounds_finite_values():
+@pytest.mark.parametrize(
+    "action",
+    [
+        np.array([-0.5, 0.25], dtype=np.float32),
+        np.array([-0.5, 0.25, 1.0]),  # [steering, throttle, brake]：刹车位忽略
+    ],
+    ids=["two-elements", "three-elements"],
+)
+def test_take_action_accepts_two_or_three_elements_using_first_two(action):
     handler = _handler()
     handler.loaded = True
     handler.obs_inflight = True
@@ -313,7 +320,7 @@ def test_take_action_accepts_exactly_two_in_bounds_finite_values():
     queued = []
     handler.client.queue_message = queued.append
 
-    handler.take_action(np.array([-0.5, 0.25], dtype=np.float32))
+    handler.take_action(action)
 
     np.testing.assert_allclose(handler._inflight[0], [0.6, 0.7])
     np.testing.assert_allclose(handler._inflight[1], [-0.5, 0.25])

@@ -9,6 +9,7 @@ import logging
 import math
 import os
 import random
+import threading
 import time
 import types
 from collections.abc import Mapping
@@ -128,7 +129,7 @@ class DonkeyUnitySimContoller:
         timeout = self.handler.observe_timeout if strict_timeout else 15.0
         deadline = time.monotonic() + timeout
         try:
-            while not self.handler.loaded:
+            while not (self.handler.loaded and self.handler._config_ready.is_set()):
                 if not self.client.is_connected():
                     raise ConnectionError("simulator disconnected while loading")
                 if time.monotonic() >= deadline:
@@ -221,6 +222,9 @@ class DonkeyUnitySimHandler(IMesgHandler):
         self.conf = conf
         self.SceneToLoad = conf["level"]
         self.loaded = False
+        # loaded 供手刹控制/外部检查在车到达时即置位;初始 send_config 在回调里
+        # 异步继续执行,用独立事件让 wait_until_loaded 等到配置与尺寸就绪。
+        self._config_ready = threading.Event()
         self.max_cte = conf["max_cte"]
         self.timer = FPSTimer()
 
@@ -233,6 +237,19 @@ class DonkeyUnitySimHandler(IMesgHandler):
         self.done_on_flip = conf.get("done_on_flip", True)
         # 训练专用:连接中断或等不到新遥测时抛异常(毒化可见),而非静默返回陈旧观测
         self.raise_on_stale = conf.get("raise_on_stale", False)
+        # exit_scene 触发的断连允许一次性自动重连(场景切换会销毁 sim 端连接);
+        # 重连窗口默认 15s,短于场景加载+端口重绑时间会放弃并保持断连状态。
+        # exit_scene 恢复窗口:场景切换(menu↔track)会两次销毁连接,仅一次重连
+        # 不够——恢复窗口内每次断连都重试,car_loaded 到达即结束窗口。
+        self._scene_switch_recovering = False
+        self._scene_switch_deadline = 0.0
+        self._last_scene_switch_msg = 0.0
+        self._reconnect_worker_lock = threading.Lock()
+        self._reconnect_worker_active = False
+        # 恢复窗口 180s:Windows runner 上 menu 场景加载 ~90s(2026-12-10 run 12
+        # 实测),load_scene 到 menu→track 第二次断连之间无消息可重置窗口,
+        # 30s 会在空档内过期。窗口仅作用于 exit_scene 恢复期,普通断连语义不变。
+        self.scene_switch_reconnect_timeout = 180.0
         self.done_on_stuck = conf.get("done_on_stuck", True)
         self.stuck_time_thresh = conf.get("stuck_time_thresh", 2.5)
         # 单因子奖励修复(P3):非截断终止统一扣固定值。默认 0=关闭=旧行为,
@@ -255,6 +272,10 @@ class DonkeyUnitySimHandler(IMesgHandler):
         # sensor size - height, width, depth
         self.camera_img_size = conf["cam_resolution"]
         self.camera_img_size_b = self.camera_img_size
+        # B 相机是否已经过 cam_config_b 配置:未配置时模拟器仍可能发送默认
+        # 分辨率的 stray imageb,须忽略而非拒收整帧(camera_img_size_b 恒为
+        # tuple,不能用 None 判断配置与否——2026-12-10 实测死分支)。
+        self.camera_b_configured = False
         self.image_array = np.zeros(self.camera_img_size, dtype=np.uint8)
         self.image_array_b = None
         self.last_obs = self.image_array
@@ -346,11 +367,92 @@ class DonkeyUnitySimHandler(IMesgHandler):
         self.on_disconnect()
         if client is not None:
             client.stop()
+        # exit_scene 会触发 sim 端场景切换,menu→track 时客户端模板随旧场景
+        # 销毁、TCP 连接被关闭(2026-12-10 实机复现):仅对主动发过 exit_scene
+        # 的断连做一次性自动重连,其余断连维持现有终止语义。
+        if self._scene_switch_recovering and client is not None and time.monotonic() < self._scene_switch_deadline:
+            self._start_scene_reconnect_worker(client)
+
+    def _start_scene_reconnect_worker(self, client: "SimClient") -> None:
+        with self._reconnect_worker_lock:
+            if self._reconnect_worker_active:
+                return
+            self._reconnect_worker_active = True
+        try:
+            threading.Thread(
+                target=self._reconnect_worker,
+                args=(client,),
+                name="donkey-sim-scene-reconnect",
+                daemon=True,
+            ).start()
+        except Exception:
+            with self._reconnect_worker_lock:
+                self._reconnect_worker_active = False
+            logger.warning("failed to start scene reconnect worker", exc_info=True)
+
+    def _reconnect_worker(self, client: "SimClient") -> None:
+        try:
+            while self._scene_switch_recovering and time.monotonic() < self._scene_switch_deadline:
+                try:
+                    client.connect()
+                    logger.info("reconnected after scene switch")
+                    # 滑动窗口:每次成功重连都重置期限。场景往返在慢机器上可能
+                    # 超过固定 30s(Windows runner 实测:menu 加载+load_scene+track
+                    # 重载后断连才到),固定期限会在下一跳前过期。
+                    # 同时重置看门狗基线:此前无消息时 _last_scene_switch_msg
+                    # 仍是 0.0 或上次恢复的旧时间戳,首轮检查就会把刚建立的
+                    # 连接误判成静默 15s 并强杀,造成每秒重连风暴。
+                    self._last_scene_switch_msg = time.monotonic()
+                    self._scene_switch_deadline = self._last_scene_switch_msg + self.scene_switch_reconnect_timeout
+                except Exception as exc:  # noqa: BLE001 - 重连窗口内连接被拒/未监听属预期
+                    logger.warning("reconnect after scene switch failed: %s", exc)
+                    time.sleep(0.5)
+                    continue
+
+                # 看门狗:重连可能落在正在卸载场景的服务器上,此后永无消息
+                # (Windows runner 实测:重连成功但 180s 零流量)。15s 无消息则
+                # 主动断开,由下一轮 connect 自愈。
+                last_msg = self._last_scene_switch_msg
+                while self._scene_switch_recovering and time.monotonic() < self._scene_switch_deadline:
+                    time.sleep(1.0)
+                    if self.client is not client:
+                        # 本轮连接已被下一次场景切换断开;立刻回到外层重连,
+                        # 不依赖新一轮 on_abort 另起 worker 并发操作同一连接。
+                        break
+                    is_connected = getattr(client, "is_connected", None)
+                    if callable(is_connected) and not is_connected():
+                        break
+                    if self._last_scene_switch_msg != last_msg:
+                        last_msg = self._last_scene_switch_msg
+                        continue
+                    if time.monotonic() - last_msg > 15.0:
+                        logger.warning("scene switch session silent for 15s; forcing reconnect")
+                        try:
+                            client.stop()
+                        except Exception:  # noqa: BLE001 - stop 幂等,异常也继续重连
+                            pass
+                        break
+            if self._scene_switch_recovering:
+                logger.error("gave up reconnecting after scene switch")
+        finally:
+            with self._reconnect_worker_lock:
+                self._reconnect_worker_active = False
+                # 退出与新一轮 send_exit_scene/on_abort 的竞态:若新恢复期
+                # 已打开且还没有连接,由本线程补起一个 worker 接续处理。
+                restart = (
+                    self._scene_switch_recovering and self.client is None and time.monotonic() < self._scene_switch_deadline
+                )
+            if restart:
+                self._start_scene_reconnect_worker(client)
 
     def on_need_car_config(self, message: Dict[str, Any]) -> None:
         logger.info("on need car config")
         self.loaded = True
-        self.send_config(self.conf)
+        self._config_ready.clear()
+        try:
+            self.send_config(self.conf)
+        finally:
+            self._config_ready.set()
 
     def on_collision_with_starting_line(self, message: Dict[str, Any]) -> None:
         if self.current_lap_time == 0.0:
@@ -372,192 +474,157 @@ class DonkeyUnitySimHandler(IMesgHandler):
                 return_dict[key] = dict_[key]
         return return_dict
 
-    def send_config(self, conf: Dict[str, Any]) -> None:
+    _CAM_CONFIG_KEYS = [
+        "img_w",
+        "img_h",
+        "img_d",
+        "img_enc",
+        "fov",
+        "fish_eye_x",
+        "fish_eye_y",
+        "offset_x",
+        "offset_y",
+        "offset_z",
+        "rot_x",
+        "rot_y",
+        "rot_z",
+        "fps",
+        "jpeg_quality",
+    ]
+    _CAR_CONFIG_KEYS = [
+        "body_style",
+        "body_rgb",
+        "car_name",
+        "font_size",
+        "ctl_step_ms",
+        "rl_mode",
+        "control_timeout_ms",
+        "observe_player",
+    ]
+    _LIDAR_CONFIG_KEYS = [
+        "deg_per_sweep_inc",
+        "deg_ang_down",
+        "deg_ang_delta",
+        "num_sweeps_levels",
+        "max_range",
+        "noise",
+        "offset_x",
+        "offset_y",
+        "offset_z",
+        "rot_x",
+    ]
+
+    def _prepare_config_values(self, conf: Dict[str, Any]) -> Tuple[Dict[str, Any], Dict[str, Any]]:
         if "degPerSweepInc" in conf:
             raise ValueError("LIDAR config keys were renamed to use snake_case name instead of CamelCase")
+        for key in ("lidar_config", "cam_config", "cam_config_b", "car_config"):
+            if key in conf and not isinstance(conf[key], Mapping):
+                raise ValueError(f"{key} must be a mapping")
+        if "lidar_config" in conf and "degPerSweepInc" in conf["lidar_config"]:
+            raise ValueError("LIDAR config keys were renamed to use snake_case name instead of CamelCase")
+
+        car_config = self.extract_keys(conf, self._CAR_CONFIG_KEYS)
+        if "car_config" in conf:
+            car_config.update(self.extract_keys(conf["car_config"], self._CAR_CONFIG_KEYS))
+
+        lidar_config = self.extract_keys(conf, self._LIDAR_CONFIG_KEYS)
         if "lidar_config" in conf:
-            lidar_config = conf["lidar_config"]
-            if not isinstance(lidar_config, Mapping):
-                raise ValueError("lidar_config must be a mapping")
-            if "degPerSweepInc" in lidar_config:
-                raise ValueError("LIDAR config keys were renamed to use snake_case name instead of CamelCase")
-            self._validate_lidar_geometry(
-                lidar_config.get("deg_per_sweep_inc", 2.0),
-                lidar_config.get("max_range", 50.0),
-                lidar_config.get("num_sweeps_levels", 1),
-            )
+            lidar_config.update(self.extract_keys(conf["lidar_config"], self._LIDAR_CONFIG_KEYS))
+        self._validate_lidar_geometry(
+            lidar_config.get("deg_per_sweep_inc", 2.0),
+            lidar_config.get("max_range", 50.0),
+            lidar_config.get("num_sweeps_levels", 1),
+        )
+        return car_config, lidar_config
+
+    def send_config(self, conf: Dict[str, Any]) -> None:
+        car_config, lidar_config = self._prepare_config_values(conf)
 
         logger.info("sending car config.")
-        # both ways work, car_config shouldn't interfere with other config, so keeping the two alternative
-        self.set_car_config(conf)
-        if "car_config" in conf.keys():
-            self.set_car_config(conf["car_config"])
+        if car_config:
+            self.send_car_config(**car_config)
             logger.info("done sending car config.")
 
-        if "cam_config" in conf.keys():
-            cam_config = self.extract_keys(
-                conf["cam_config"],
-                [
-                    "img_w",
-                    "img_h",
-                    "img_d",
-                    "img_enc",
-                    "fov",
-                    "fish_eye_x",
-                    "fish_eye_y",
-                    "offset_x",
-                    "offset_y",
-                    "offset_z",
-                    "rot_x",
-                    "rot_y",
-                    "rot_z",
-                    "fps",
-                ],
-            )
-            # cam_resolution 原生映射:客户端缓冲尺寸必须同步给 sim 相机,
-            # 否则 sim 按默认 120×160 出图、本地按 240×320 解码,空间与实际
-            # 观测错位(2026-10-20 分辨率路线探针实测)。单轴覆盖也要补齐
-            # 另一轴的缺省值,并让本地声明/缓冲与最终发送尺寸一致。
-            if getattr(self, "camera_img_size", None):
-                height, width, depth = self.camera_img_size
-                img_w = cam_config.get("img_w")
-                img_h = cam_config.get("img_h")
-                if isinstance(img_w, (int, np.integer)) and not isinstance(img_w, bool) and img_w > 0:
-                    width = img_w
-                else:
-                    cam_config["img_w"] = width
-                if isinstance(img_h, (int, np.integer)) and not isinstance(img_h, bool) and img_h > 0:
-                    height = img_h
-                else:
-                    cam_config["img_h"] = height
-                self.camera_img_size = (height, width, depth)
-                self.image_array = np.zeros(self.camera_img_size, dtype=np.uint8)
-                self.last_obs = self.image_array
-            self.send_cam_config(**cam_config)
-            logger.info(f"done sending cam config. {cam_config}")
+        self._apply_cam_config_from_conf(conf)
+        self._apply_cam_config_b_from_conf(conf)
 
-        if "cam_config_b" in conf.keys():
-            cam_config_b = self.extract_keys(
-                conf["cam_config_b"],
-                [
-                    "img_w",
-                    "img_h",
-                    "img_d",
-                    "img_enc",
-                    "fov",
-                    "fish_eye_x",
-                    "fish_eye_y",
-                    "offset_x",
-                    "offset_y",
-                    "offset_z",
-                    "rot_x",
-                    "rot_y",
-                    "rot_z",
-                    "fps",
-                ],
-            )
-            height, width, depth = self.camera_img_size
-            img_w = cam_config_b.get("img_w")
-            img_h = cam_config_b.get("img_h")
-            img_d = cam_config_b.get("img_d")
-            if isinstance(img_w, (int, np.integer)) and not isinstance(img_w, bool) and img_w > 0:
-                width = img_w
-            else:
-                cam_config_b["img_w"] = width
-            if isinstance(img_h, (int, np.integer)) and not isinstance(img_h, bool) and img_h > 0:
-                height = img_h
-            else:
-                cam_config_b["img_h"] = height
-            if isinstance(img_d, (int, np.integer)) and not isinstance(img_d, bool) and img_d > 0:
-                depth = img_d
-            else:
-                cam_config_b["img_d"] = depth
-            self.camera_img_size_b = (height, width, depth)
-            self.send_cam_config(**cam_config_b, msg_type="cam_config_b")
-            logger.info(f"done sending cam config B. {cam_config_b}")
-            self.image_array_b = np.zeros(self.camera_img_size_b, dtype=np.uint8)
-
-        if "lidar_config" in conf.keys():
-            lidar_config = self.extract_keys(
-                conf["lidar_config"],
-                [
-                    "deg_per_sweep_inc",
-                    "deg_ang_down",
-                    "deg_ang_delta",
-                    "num_sweeps_levels",
-                    "max_range",
-                    "noise",
-                    "offset_x",
-                    "offset_y",
-                    "offset_z",
-                    "rot_x",
-                ],
-            )
+        if lidar_config:
             self.send_lidar_config(**lidar_config)
             logger.info(f"done sending lidar config., {lidar_config}")
+            if "lidar_config" not in conf:
+                logger.warning("""This way of passing lidar_config is deprecated,
+                    please wrap the parameters in a sub-dictionary with the key 'lidar_config'.
+                    Example: GYM_CONF = {'lidar_config':""" + str(lidar_config) + "}")
 
-        # what follows is needed in order not to break older conf
+    def _apply_cam_config_from_conf(self, conf: Dict[str, Any]) -> None:
+        flat_cam_config = self.extract_keys(conf, self._CAM_CONFIG_KEYS)
+        has_cam_config = "cam_config" in conf
+        cam_resolution = conf.get("cam_resolution")
+        # 非默认 cam_resolution 即使没写 cam_config 也要下发,否则 sim 保持
+        # 场景默认尺寸导致所有帧被本地形状校验拒收;默认 120×160 且无相机
+        # 键时保持零配置不发消息。全程不修改调用方的 conf。
+        resolution_override = cam_resolution is not None and tuple(cam_resolution) != (120, 160, 3)
+        if not has_cam_config and not resolution_override and not flat_cam_config:
+            return
 
-        cam_config = self.extract_keys(
-            conf,
-            [
-                "img_w",
-                "img_h",
-                "img_d",
-                "img_enc",
-                "fov",
-                "fish_eye_x",
-                "fish_eye_y",
-                "offset_x",
-                "offset_y",
-                "offset_z",
-                "rot_x",
-                "rot_y",
-                "rot_z",
-                "fps",
-            ],
-        )
-        if cam_config != {}:
-            self.send_cam_config(**cam_config)
-            logger.info(f"done sending cam config. {cam_config}")
+        # 嵌套 cam_config 优先、顶层扁平键补缺,合并为一条消息:分两条发会让
+        # 后一条默认值覆盖嵌套值(如 img_enc='0' 重开 'none' 关闭的采集),并误报弃用警告。
+        cam_config = dict(flat_cam_config)
+        if has_cam_config:
+            cam_config.update(self.extract_keys(conf["cam_config"], self._CAM_CONFIG_KEYS))
+
+        base_size = cam_resolution if cam_resolution is not None else self.camera_img_size
+        height, width, depth = base_size
+        img_w = cam_config.get("img_w")
+        img_h = cam_config.get("img_h")
+        if isinstance(img_w, (int, np.integer)) and not isinstance(img_w, bool) and img_w > 0:
+            width = img_w
+        else:
+            cam_config["img_w"] = width
+        if isinstance(img_h, (int, np.integer)) and not isinstance(img_h, bool) and img_h > 0:
+            height = img_h
+        else:
+            cam_config["img_h"] = height
+        self.camera_img_size = (height, width, depth)
+        self.image_array = np.zeros(self.camera_img_size, dtype=np.uint8)
+        self.last_obs = self.image_array
+        self.send_cam_config(**cam_config)
+        logger.info(f"done sending cam config. {cam_config}")
+        if not has_cam_config and flat_cam_config:
             logger.warning("""This way of passing cam_config is deprecated,
                 please wrap the parameters in a sub-dictionary with the key 'cam_config'.
-                Example: GYM_CONF = {'cam_config':""" + str(cam_config) + "}")
+                Example: GYM_CONF = {'cam_config':""" + str(flat_cam_config) + "}")
 
-        lidar_config = self.extract_keys(
-            conf,
-            [
-                "deg_per_sweep_inc",
-                "deg_ang_down",
-                "deg_ang_delta",
-                "num_sweeps_levels",
-                "max_range",
-                "noise",
-                "offset_x",
-                "offset_y",
-                "offset_z",
-                "rot_x",
-            ],
-        )
-        if lidar_config != {}:
-            self.send_lidar_config(**lidar_config)
-            logger.info(f"done sending lidar config., {lidar_config}")
-            logger.warning("""This way of passing lidar_config is deprecated,
-                please wrap the parameters in a sub-dictionary with the key 'lidar_config'.
-                Example: GYM_CONF = {'lidar_config':""" + str(lidar_config) + "}")
+    def _apply_cam_config_b_from_conf(self, conf: Dict[str, Any]) -> None:
+        if "cam_config_b" not in conf:
+            return
+        cam_config_b = self.extract_keys(conf["cam_config_b"], self._CAM_CONFIG_KEYS)
+        height, width, depth = self.camera_img_size
+        img_w = cam_config_b.get("img_w")
+        img_h = cam_config_b.get("img_h")
+        img_d = cam_config_b.get("img_d")
+        if isinstance(img_w, (int, np.integer)) and not isinstance(img_w, bool) and img_w > 0:
+            width = img_w
+        else:
+            cam_config_b["img_w"] = width
+        if isinstance(img_h, (int, np.integer)) and not isinstance(img_h, bool) and img_h > 0:
+            height = img_h
+        else:
+            cam_config_b["img_h"] = height
+        if isinstance(img_d, (int, np.integer)) and not isinstance(img_d, bool) and img_d > 0:
+            depth = img_d
+        else:
+            cam_config_b["img_d"] = depth
+        self.camera_img_size_b = (height, width, depth)
+        self.camera_b_configured = True
+        self.send_cam_config(**cam_config_b, msg_type="cam_config_b")
+        logger.info(f"done sending cam config B. {cam_config_b}")
+        self.image_array_b = np.zeros(self.camera_img_size_b, dtype=np.uint8)
 
     def set_car_config(self, conf: Dict[str, Any]) -> None:
-        if "body_style" in conf:
-            self.send_car_config(
-                conf["body_style"],
-                conf["body_rgb"],
-                conf["car_name"],
-                conf["font_size"],
-                ctl_step_ms=conf.get("ctl_step_ms"),
-            )
-        elif conf.get("ctl_step_ms"):
-            # 只给量化控制字段时也发完整 car_config(sim 端解析需要 body_* 键)
-            self.send_car_config(ctl_step_ms=conf["ctl_step_ms"])
+        car_config = self.extract_keys(conf, self._CAR_CONFIG_KEYS)
+        if car_config:
+            self.send_car_config(**car_config)
 
     def set_racer_bio(self, conf: Dict[str, Any]) -> None:
         if "bio" in conf:
@@ -575,6 +642,12 @@ class DonkeyUnitySimHandler(IMesgHandler):
             return
         msg_type = message["msg_type"]
         logger.debug("got message :" + msg_type)
+        # 场景切换恢复窗口:任何正常消息都证明链路存活,重置期限。
+        # Windows runner 上 menu 场景加载 ~90s,仅靠「重连成功」重置的滑动
+        # 窗口会在 menu→track 的第二次断连前过期(2026-12-10 run 12 实测)。
+        if self._scene_switch_recovering and msg_type != "aborted":
+            self._last_scene_switch_msg = time.monotonic()
+            self._scene_switch_deadline = time.monotonic() + self.scene_switch_reconnect_timeout
         if msg_type in self.fns:
             self.fns[msg_type](message)
         else:
@@ -683,10 +756,14 @@ class DonkeyUnitySimHandler(IMesgHandler):
             values = np.asarray(action)
         except (TypeError, ValueError) as exc:
             raise ValueError("action must contain exactly two finite in-bounds numbers") from exc
-        if values.shape != (2,):
+        # donkeycar 侧动作约定是 [steering, throttle, brake]（upstream dgym
+        # 自 2020 年起一直传三元素），模拟器没有刹车维度，第三位忽略；
+        # 2026-11-30 加固收紧成恰好 2 元素后与 DonkeyDrift dgym 契约撞车
+        # （每次 step 抛异常 → 重连风暴），恢复兼容两种形状。
+        if values.shape not in ((2,), (3,)):
             raise ValueError("action must contain exactly two finite in-bounds numbers")
 
-        steer, throttle = values
+        steer, throttle = values[0], values[1]
         for name, value in (("steering", steer), ("throttle", throttle)):
             if isinstance(value, (bool, np.bool_)) or not isinstance(value, Real) or not math.isfinite(value):
                 raise ValueError(f"action {name} must be a finite number")
@@ -823,9 +900,16 @@ class DonkeyUnitySimHandler(IMesgHandler):
         dist = total_distance - self._np_window[0][1]
         # Measure before pruning so a sparse sample still spans the elapsed
         # stationary gap instead of discarding the window's starting anchor.
-        # 窗满判定留 0.25s 容差:修剪用 t >= now-timeout,最老帧比 now-timeout 新
-        # 最多一个步长,span 永远差一步到不了 timeout(2026-10-20 探针实测定案)
-        if span >= self.no_progress_timeout - 0.25 and dist < self.no_progress_dist:
+        # 窗满判定容差随实测遥测间隔缩放(上限 0.25s 保留历史行为):固定
+        # 0.25s 容差对小 timeout 会让阈值变负、第二个遥测样本即终止
+        # (2026-12-10 实测 no_progress_timeout=0.1 秒杀)。稀疏采样
+        # (dt>=0.5s)时容差回到 0.25s,既有训练基线行为不变。
+        if len(self._np_window) >= 2:
+            last_dt = self._np_window[-1][0] - self._np_window[-2][0]
+            slack = max(min(0.25, last_dt * 0.5), 1e-6)
+        else:
+            slack = 0.25
+        if span >= self.no_progress_timeout - slack and dist < self.no_progress_dist:
             logger.debug(f"game over: no progress {dist:.2f}m in {span:.1f}s")
             self.over = True
             return True
@@ -972,7 +1056,14 @@ class DonkeyUnitySimHandler(IMesgHandler):
         if image_b_key in message:
             image_b = self._decode_telemetry_image(message[image_b_key], image_b_key, self.camera_img_size_b)
             if image_b is None:
-                return
+                # 未请求 B 相机(cam_config_b 缺失)时,模拟器可能仍在发送默认
+                # 分辨率的 imageb(实测 120×160):把它当可选字段忽略,而不是
+                # 拒收整帧——否则主图像也被连带丢弃,源帧率钉死。配置过 B
+                # 相机后保持严格:尺寸不符/损坏的 imageb 拒收整帧。
+                if not self.camera_b_configured:
+                    image_b = None
+                else:
+                    return
 
         try:
             updates = self._validated_telemetry_updates(message)
@@ -1074,6 +1165,8 @@ class DonkeyUnitySimHandler(IMesgHandler):
     def on_car_loaded(self, message: Dict[str, Any]) -> None:
         logger.debug("car loaded")
         self.loaded = True
+        # 场景切换恢复完成:车已加载、遥测恢复,结束重连窗口。
+        self._scene_switch_recovering = False
         # Enable hand brake, so the car doesn't move
         self.send_control(0, 0, 1.0)
         self.on_need_car_config({})
@@ -1134,6 +1227,12 @@ class DonkeyUnitySimHandler(IMesgHandler):
         self.queue_message(msg)
 
     def send_exit_scene(self) -> None:
+        # exit_scene 之后 sim 端会做 menu↔track 两次场景切换、各销毁一次连接:
+        # 打开恢复窗口,期间每次断连都自动重连,car_loaded 到达即结束(见
+        # on_abort/on_car_loaded)。2026-12-10 Windows runner 实测单次重连
+        # 落在菜单场景后再次被切场景断开,必须允许重复重连。
+        self._scene_switch_recovering = True
+        self._scene_switch_deadline = time.monotonic() + self.scene_switch_reconnect_timeout
         msg = {"msg_type": "exit_scene"}
         self.queue_message(msg)
 
@@ -1144,6 +1243,9 @@ class DonkeyUnitySimHandler(IMesgHandler):
         car_name: str = "car",
         font_size: int = 100,
         ctl_step_ms: Optional[int] = None,
+        rl_mode: Optional[int] = None,
+        control_timeout_ms: Optional[float] = None,
+        observe_player: Optional[int] = None,
     ):
         """
         # body_style = "donkey" | "bare" | "car01" | "f1" | "cybertruck"
@@ -1166,9 +1268,15 @@ class DonkeyUnitySimHandler(IMesgHandler):
             "font_size": str(font_size),
         }
         # 量化异步控制(相位协议):>0 时 sim 把控制应用与遥测对齐到物理网格边界,
-        # 动作-观测配对与同步步进 time_step=ctl_step 同构;None/0=旧行为。
-        if ctl_step_ms:
+        # 动作-观测配对与同步步进 time_step=ctl_step 同构;0=显式关闭(旧行为)。
+        if ctl_step_ms is not None:
             msg["ctl_step_ms"] = str(int(ctl_step_ms))
+        if rl_mode is not None:
+            msg["rl_mode"] = str(int(rl_mode))
+        if control_timeout_ms is not None:
+            msg["control_timeout_ms"] = str(float(control_timeout_ms))
+        if observe_player is not None:
+            msg["observe_player"] = str(int(observe_player))
         self.blocking_send(msg)
         time.sleep(0.1)
 
@@ -1205,6 +1313,7 @@ class DonkeyUnitySimHandler(IMesgHandler):
         rot_y: float = 0.0,
         rot_z: float = 0.0,
         fps: float = 0.0,
+        jpeg_quality: int = 0,
     ) -> None:
         """Camera config
         set any field to Zero to get the default camera setting.
@@ -1235,6 +1344,8 @@ class DonkeyUnitySimHandler(IMesgHandler):
         # 仅显式请求正帧率时发键，保持旧模拟器协议兼容。
         if fps > 0:
             msg["fps"] = str(fps)
+        if jpeg_quality > 0:
+            msg["jpeg_quality"] = str(jpeg_quality)
         self.blocking_send(msg)
         time.sleep(0.1)
 
