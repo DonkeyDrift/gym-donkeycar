@@ -467,198 +467,149 @@ class DonkeyUnitySimHandler(IMesgHandler):
                 return_dict[key] = dict_[key]
         return return_dict
 
-    def send_config(self, conf: Dict[str, Any]) -> None:
+    _CAM_CONFIG_KEYS = [
+        "img_w",
+        "img_h",
+        "img_d",
+        "img_enc",
+        "fov",
+        "fish_eye_x",
+        "fish_eye_y",
+        "offset_x",
+        "offset_y",
+        "offset_z",
+        "rot_x",
+        "rot_y",
+        "rot_z",
+        "fps",
+        "jpeg_quality",
+    ]
+    _CAR_CONFIG_KEYS = [
+        "body_style",
+        "body_rgb",
+        "car_name",
+        "font_size",
+        "ctl_step_ms",
+    ]
+    _LIDAR_CONFIG_KEYS = [
+        "deg_per_sweep_inc",
+        "deg_ang_down",
+        "deg_ang_delta",
+        "num_sweeps_levels",
+        "max_range",
+        "noise",
+        "offset_x",
+        "offset_y",
+        "offset_z",
+        "rot_x",
+    ]
+
+    def _prepare_config_values(self, conf: Dict[str, Any]) -> Tuple[Dict[str, Any], Dict[str, Any]]:
         if "degPerSweepInc" in conf:
             raise ValueError("LIDAR config keys were renamed to use snake_case name instead of CamelCase")
+        for key in ("lidar_config", "cam_config", "cam_config_b", "car_config"):
+            if key in conf and not isinstance(conf[key], Mapping):
+                raise ValueError(f"{key} must be a mapping")
+        if "lidar_config" in conf and "degPerSweepInc" in conf["lidar_config"]:
+            raise ValueError("LIDAR config keys were renamed to use snake_case name instead of CamelCase")
+
+        car_config = self.extract_keys(conf, self._CAR_CONFIG_KEYS)
+        if "car_config" in conf:
+            car_config.update(self.extract_keys(conf["car_config"], self._CAR_CONFIG_KEYS))
+
+        lidar_config = self.extract_keys(conf, self._LIDAR_CONFIG_KEYS)
         if "lidar_config" in conf:
-            lidar_config = conf["lidar_config"]
-            if not isinstance(lidar_config, Mapping):
-                raise ValueError("lidar_config must be a mapping")
-            if "degPerSweepInc" in lidar_config:
-                raise ValueError("LIDAR config keys were renamed to use snake_case name instead of CamelCase")
-            self._validate_lidar_geometry(
-                lidar_config.get("deg_per_sweep_inc", 2.0),
-                lidar_config.get("max_range", 50.0),
-                lidar_config.get("num_sweeps_levels", 1),
-            )
+            lidar_config.update(self.extract_keys(conf["lidar_config"], self._LIDAR_CONFIG_KEYS))
+        self._validate_lidar_geometry(
+            lidar_config.get("deg_per_sweep_inc", 2.0),
+            lidar_config.get("max_range", 50.0),
+            lidar_config.get("num_sweeps_levels", 1),
+        )
+        return car_config, lidar_config
+
+    def send_config(self, conf: Dict[str, Any]) -> None:
+        car_config, lidar_config = self._prepare_config_values(conf)
 
         logger.info("sending car config.")
-        # both ways work, car_config shouldn't interfere with other config, so keeping the two alternative
-        self.set_car_config(conf)
-        if "car_config" in conf.keys():
-            self.set_car_config(conf["car_config"])
+        if car_config:
+            self.send_car_config(**car_config)
             logger.info("done sending car config.")
 
-        # 只设置 cam_resolution 而不设 cam_config 时,sim 相机保持场景默认
-        # 120×160,与本地声明的观测空间不符——每一帧都被尺寸校验拒收、
-        # obs 永久冻结且无报错(2026-12-10 实机验收踩中)。此处从
-        # cam_resolution 推导相机配置一并下发;默认 120×160 与 sim 默认
-        # 一致,不发消息、保持零配置行为不变。
-        cam_resolution = conf.get("cam_resolution")
-        if "cam_config" not in conf and cam_resolution is not None and tuple(cam_resolution) != (120, 160, 3):
-            conf["cam_config"] = {}
+        self._apply_cam_config_from_conf(conf)
+        self._apply_cam_config_b_from_conf(conf)
 
-        if "cam_config" in conf.keys():
-            cam_config = self.extract_keys(
-                conf["cam_config"],
-                [
-                    "img_w",
-                    "img_h",
-                    "img_d",
-                    "img_enc",
-                    "fov",
-                    "fish_eye_x",
-                    "fish_eye_y",
-                    "offset_x",
-                    "offset_y",
-                    "offset_z",
-                    "rot_x",
-                    "rot_y",
-                    "rot_z",
-                    "fps",
-                    "jpeg_quality",
-                ],
-            )
-            # cam_resolution 原生映射:客户端缓冲尺寸必须同步给 sim 相机,
-            # 否则 sim 按默认 120×160 出图、本地按 240×320 解码,空间与实际
-            # 观测错位(2026-10-20 分辨率路线探针实测)。单轴覆盖也要补齐
-            # 另一轴的缺省值,并让本地声明/缓冲与最终发送尺寸一致。
-            if getattr(self, "camera_img_size", None):
-                height, width, depth = self.camera_img_size
-                img_w = cam_config.get("img_w")
-                img_h = cam_config.get("img_h")
-                if isinstance(img_w, (int, np.integer)) and not isinstance(img_w, bool) and img_w > 0:
-                    width = img_w
-                else:
-                    cam_config["img_w"] = width
-                if isinstance(img_h, (int, np.integer)) and not isinstance(img_h, bool) and img_h > 0:
-                    height = img_h
-                else:
-                    cam_config["img_h"] = height
-                self.camera_img_size = (height, width, depth)
-                self.image_array = np.zeros(self.camera_img_size, dtype=np.uint8)
-                self.last_obs = self.image_array
-            # 扁平 conf 直连路径(DonkeyDrift dgym):fps/jpeg_quality 等相机
-            # 键不在嵌套 cam_config 里,须从顶层补传,否则 sim 端收不到
-            # fps 键、默认 20fps 出帧(2026-12-06 实测)。
-            for key in ("fps", "jpeg_quality"):
-                if key in conf and key not in cam_config:
-                    cam_config[key] = conf[key]
-            self.send_cam_config(**cam_config)
-            logger.info(f"done sending cam config. {cam_config}")
-
-        if "cam_config_b" in conf.keys():
-            cam_config_b = self.extract_keys(
-                conf["cam_config_b"],
-                [
-                    "img_w",
-                    "img_h",
-                    "img_d",
-                    "img_enc",
-                    "fov",
-                    "fish_eye_x",
-                    "fish_eye_y",
-                    "offset_x",
-                    "offset_y",
-                    "offset_z",
-                    "rot_x",
-                    "rot_y",
-                    "rot_z",
-                    "fps",
-                    "jpeg_quality",
-                ],
-            )
-            height, width, depth = self.camera_img_size
-            img_w = cam_config_b.get("img_w")
-            img_h = cam_config_b.get("img_h")
-            img_d = cam_config_b.get("img_d")
-            if isinstance(img_w, (int, np.integer)) and not isinstance(img_w, bool) and img_w > 0:
-                width = img_w
-            else:
-                cam_config_b["img_w"] = width
-            if isinstance(img_h, (int, np.integer)) and not isinstance(img_h, bool) and img_h > 0:
-                height = img_h
-            else:
-                cam_config_b["img_h"] = height
-            if isinstance(img_d, (int, np.integer)) and not isinstance(img_d, bool) and img_d > 0:
-                depth = img_d
-            else:
-                cam_config_b["img_d"] = depth
-            self.camera_img_size_b = (height, width, depth)
-            self.camera_b_configured = True
-            self.send_cam_config(**cam_config_b, msg_type="cam_config_b")
-            logger.info(f"done sending cam config B. {cam_config_b}")
-            self.image_array_b = np.zeros(self.camera_img_size_b, dtype=np.uint8)
-
-        if "lidar_config" in conf.keys():
-            lidar_config = self.extract_keys(
-                conf["lidar_config"],
-                [
-                    "deg_per_sweep_inc",
-                    "deg_ang_down",
-                    "deg_ang_delta",
-                    "num_sweeps_levels",
-                    "max_range",
-                    "noise",
-                    "offset_x",
-                    "offset_y",
-                    "offset_z",
-                    "rot_x",
-                ],
-            )
+        if lidar_config:
             self.send_lidar_config(**lidar_config)
             logger.info(f"done sending lidar config., {lidar_config}")
+            if "lidar_config" not in conf:
+                logger.warning("""This way of passing lidar_config is deprecated,
+                    please wrap the parameters in a sub-dictionary with the key 'lidar_config'.
+                    Example: GYM_CONF = {'lidar_config':""" + str(lidar_config) + "}")
 
-        # what follows is needed in order not to break older conf
+    def _apply_cam_config_from_conf(self, conf: Dict[str, Any]) -> None:
+        flat_cam_config = self.extract_keys(conf, self._CAM_CONFIG_KEYS)
+        has_cam_config = "cam_config" in conf
+        cam_resolution = conf.get("cam_resolution")
+        # 非默认 cam_resolution 即使没写 cam_config 也要下发,否则 sim 保持
+        # 场景默认尺寸导致所有帧被本地形状校验拒收;默认 120×160 且无相机
+        # 键时保持零配置不发消息。全程不修改调用方的 conf。
+        resolution_override = cam_resolution is not None and tuple(cam_resolution) != (120, 160, 3)
+        if not has_cam_config and not resolution_override and not flat_cam_config:
+            return
 
-        cam_config = self.extract_keys(
-            conf,
-            [
-                "img_w",
-                "img_h",
-                "img_d",
-                "img_enc",
-                "fov",
-                "fish_eye_x",
-                "fish_eye_y",
-                "offset_x",
-                "offset_y",
-                "offset_z",
-                "rot_x",
-                "rot_y",
-                "rot_z",
-                "fps",
-                "jpeg_quality",
-            ],
-        )
-        if cam_config != {}:
-            self.send_cam_config(**cam_config)
-            logger.info(f"done sending cam config. {cam_config}")
+        # 嵌套 cam_config 优先、顶层扁平键补缺,合并为一条消息:分两条发会让
+        # 后一条默认值覆盖嵌套值(如 img_enc='0' 重开 'none' 关闭的采集),并误报弃用警告。
+        cam_config = dict(flat_cam_config)
+        if has_cam_config:
+            cam_config.update(self.extract_keys(conf["cam_config"], self._CAM_CONFIG_KEYS))
+
+        base_size = cam_resolution if cam_resolution is not None else self.camera_img_size
+        height, width, depth = base_size
+        img_w = cam_config.get("img_w")
+        img_h = cam_config.get("img_h")
+        if isinstance(img_w, (int, np.integer)) and not isinstance(img_w, bool) and img_w > 0:
+            width = img_w
+        else:
+            cam_config["img_w"] = width
+        if isinstance(img_h, (int, np.integer)) and not isinstance(img_h, bool) and img_h > 0:
+            height = img_h
+        else:
+            cam_config["img_h"] = height
+        self.camera_img_size = (height, width, depth)
+        self.image_array = np.zeros(self.camera_img_size, dtype=np.uint8)
+        self.last_obs = self.image_array
+        self.send_cam_config(**cam_config)
+        logger.info(f"done sending cam config. {cam_config}")
+        if not has_cam_config and flat_cam_config:
             logger.warning("""This way of passing cam_config is deprecated,
                 please wrap the parameters in a sub-dictionary with the key 'cam_config'.
-                Example: GYM_CONF = {'cam_config':""" + str(cam_config) + "}")
+                Example: GYM_CONF = {'cam_config':""" + str(flat_cam_config) + "}")
 
-        lidar_config = self.extract_keys(
-            conf,
-            [
-                "deg_per_sweep_inc",
-                "deg_ang_down",
-                "deg_ang_delta",
-                "num_sweeps_levels",
-                "max_range",
-                "noise",
-                "offset_x",
-                "offset_y",
-                "offset_z",
-                "rot_x",
-            ],
-        )
-        if lidar_config != {}:
-            self.send_lidar_config(**lidar_config)
-            logger.info(f"done sending lidar config., {lidar_config}")
-            logger.warning("""This way of passing lidar_config is deprecated,
-                please wrap the parameters in a sub-dictionary with the key 'lidar_config'.
-                Example: GYM_CONF = {'lidar_config':""" + str(lidar_config) + "}")
+    def _apply_cam_config_b_from_conf(self, conf: Dict[str, Any]) -> None:
+        if "cam_config_b" not in conf:
+            return
+        cam_config_b = self.extract_keys(conf["cam_config_b"], self._CAM_CONFIG_KEYS)
+        height, width, depth = self.camera_img_size
+        img_w = cam_config_b.get("img_w")
+        img_h = cam_config_b.get("img_h")
+        img_d = cam_config_b.get("img_d")
+        if isinstance(img_w, (int, np.integer)) and not isinstance(img_w, bool) and img_w > 0:
+            width = img_w
+        else:
+            cam_config_b["img_w"] = width
+        if isinstance(img_h, (int, np.integer)) and not isinstance(img_h, bool) and img_h > 0:
+            height = img_h
+        else:
+            cam_config_b["img_h"] = height
+        if isinstance(img_d, (int, np.integer)) and not isinstance(img_d, bool) and img_d > 0:
+            depth = img_d
+        else:
+            cam_config_b["img_d"] = depth
+        self.camera_img_size_b = (height, width, depth)
+        self.camera_b_configured = True
+        self.send_cam_config(**cam_config_b, msg_type="cam_config_b")
+        logger.info(f"done sending cam config B. {cam_config_b}")
+        self.image_array_b = np.zeros(self.camera_img_size_b, dtype=np.uint8)
 
     def set_car_config(self, conf: Dict[str, Any]) -> None:
         if "body_style" in conf:

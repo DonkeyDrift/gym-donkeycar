@@ -10,6 +10,7 @@ the dgym reconnect worker) blocked permanently inside the wait loop.
 """
 
 import base64
+import copy
 import io
 import json
 import logging
@@ -723,6 +724,148 @@ def test_nested_jpeg_quality_default_or_zero_omits_key():
     camera_messages = [message for message in sent if message["msg_type"].startswith("cam_config")]
     assert camera_messages
     assert all("jpeg_quality" not in message for message in camera_messages)
+
+
+def _send_config_recording(conf):
+    handler = DonkeyUnitySimHandler(conf)
+    sent = []
+    handler.client = SimpleNamespace(send_now=sent.append)
+    with patch("gym_donkeycar.envs.donkey_sim.time.sleep"):
+        handler.send_config(conf)
+    return handler, sent
+
+
+def test_send_config_merges_flat_camera_keys_without_duplicate_or_override(caplog):
+    conf = _conf(9091)
+    conf["cam_config"] = {"img_enc": "none", "img_w": 32, "img_h": 24, "fov": 90}
+    conf["jpeg_quality"] = 80
+    conf["fov"] = 60
+    conf["fps"] = 30
+
+    with caplog.at_level(logging.WARNING, logger="gym_donkeycar.envs.donkey_sim"):
+        _, sent = _send_config_recording(conf)
+
+    camera_messages = [message for message in sent if message["msg_type"] == "cam_config"]
+    assert len(camera_messages) == 1
+    message = camera_messages[0]
+    assert message["img_enc"] == "none"
+    assert int(message["fov"]) == 90
+    assert message["jpeg_quality"] == "80"
+    assert message["fps"] == "30"
+    assert not any("deprecated" in record.getMessage() for record in caplog.records)
+
+
+def test_send_config_merges_lidar_config_preserving_nested_geometry():
+    conf = _conf(9091)
+    conf["cam_resolution"] = (120, 160, 3)
+    conf["lidar_config"] = {"deg_per_sweep_inc": 1.0, "num_sweeps_levels": 4}
+    conf["noise"] = 0.1
+
+    handler, sent = _send_config_recording(conf)
+
+    lidar_messages = [message for message in sent if message["msg_type"] == "lidar_config"]
+    assert len(lidar_messages) == 1
+    message = lidar_messages[0]
+    assert float(message["degPerSweepInc"]) == 1.0
+    assert int(message["numSweepsLevels"]) == 4
+    assert float(message["noise"]) == 0.1
+    assert handler.lidar_deg_per_sweep_inc == 1.0
+    assert handler.lidar_num_sweep_levels == 4
+
+
+def test_send_config_does_not_mutate_caller_conf():
+    conf = _conf(9091)
+    snapshot = copy.deepcopy(conf)
+
+    _send_config_recording(conf)
+
+    assert conf == snapshot
+    assert "cam_config" not in conf
+
+
+def test_send_config_re_reads_updated_cam_resolution():
+    conf = _conf(9091)
+    handler = DonkeyUnitySimHandler(conf)
+    sent = []
+    handler.client = SimpleNamespace(send_now=sent.append)
+    with patch("gym_donkeycar.envs.donkey_sim.time.sleep"):
+        handler.send_config(conf)
+        conf["cam_resolution"] = (48, 64, 3)
+        sent.clear()
+        handler.send_config(conf)
+
+    assert handler.camera_img_size == (48, 64, 3)
+    assert handler.image_array.shape == (48, 64, 3)
+    camera_messages = [message for message in sent if message["msg_type"] == "cam_config"]
+    assert len(camera_messages) == 1
+    assert int(camera_messages[0]["img_w"]) == 64
+    assert int(camera_messages[0]["img_h"]) == 48
+
+
+def test_flat_cam_size_overrides_sync_local_observation_and_accept_frames():
+    conf = _conf(9091)
+    conf["cam_resolution"] = (120, 160, 3)
+    conf["img_w"] = 8
+    conf["img_h"] = 6
+
+    handler, sent = _send_config_recording(conf)
+
+    camera_messages = [message for message in sent if message["msg_type"] == "cam_config"]
+    assert len(camera_messages) == 1
+    assert int(camera_messages[0]["img_w"]) == 8
+    assert int(camera_messages[0]["img_h"]) == 6
+    assert handler.camera_img_size == (6, 8, 3)
+
+    handler.on_telemetry(json.loads(_telemetry_frame(w=8, h=6).decode()))
+    assert handler.steps_since_reset == 1
+
+
+def test_send_config_car_config_merges_without_double_send():
+    conf = _conf(9091)
+    conf["body_style"] = "donkey"
+    conf["body_rgb"] = (1, 2, 3)
+    conf["car_name"] = "top"
+    conf["font_size"] = 50
+    conf["car_config"] = {"body_style": "f1", "body_rgb": (9, 9, 9), "car_name": "nested", "font_size": 80}
+
+    _, sent = _send_config_recording(conf)
+
+    car_messages = [message for message in sent if message["msg_type"] == "car_config"]
+    assert len(car_messages) == 1
+    message = car_messages[0]
+    assert message["body_style"] == "f1"
+    assert message["car_name"] == "nested"
+    assert message["font_size"] == "80"
+
+
+@pytest.mark.parametrize("key", ["cam_config", "cam_config_b", "car_config"])
+@pytest.mark.parametrize("bad_value", [None, [], "invalid", 42])
+def test_send_config_rejects_non_mapping_subconfigs_before_any_send(key, bad_value):
+    conf = _conf(9091)
+    conf["body_style"] = "donkey"
+    conf[key] = bad_value
+    handler = DonkeyUnitySimHandler(conf)
+    sent = []
+    handler.client = SimpleNamespace(send_now=sent.append)
+
+    with patch("gym_donkeycar.envs.donkey_sim.time.sleep"), pytest.raises(ValueError, match="mapping"):
+        handler.send_config(conf)
+
+    assert sent == []
+
+
+def test_send_config_rejects_flat_invalid_lidar_geometry_before_any_send():
+    conf = _conf(9091)
+    conf["body_style"] = "donkey"
+    conf["deg_per_sweep_inc"] = 0.0
+    handler = DonkeyUnitySimHandler(conf)
+    sent = []
+    handler.client = SimpleNamespace(send_now=sent.append)
+
+    with patch("gym_donkeycar.envs.donkey_sim.time.sleep"), pytest.raises(ValueError, match="lidar|sweep"):
+        handler.send_config(conf)
+
+    assert sent == []
 
 
 class _FakeClient:
