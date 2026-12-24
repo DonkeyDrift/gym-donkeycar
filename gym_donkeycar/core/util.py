@@ -11,7 +11,11 @@ def replace_float_notation(string: str) -> str:
     :param string: The incorrect json string
     :return: Valid JSON string
     """
-    regex_french_notation = r'("[a-zA-Z_]+"\s*:\s*)(?P<num>[0-9,E-]+)(?=[,}])'
+    # Match only object values that contain a comma decimal separator (plus
+    # optional scientific exponent) so valid integers, strings, and arrays stay
+    # untouched. Allow whitespace before the ',' or '}' delimiter and arbitrary
+    # key names (digits, hyphens).
+    regex_french_notation = r'("(?:[^"\\]|\\.)*"\s*:\s*)(?P<num>-?\d+,\d+(?:[eE][+-]?\d+)?)(?=\s*[,}])'
 
     def replace_match(match):
         return match.group(1) + match.group("num").replace(",", ".")

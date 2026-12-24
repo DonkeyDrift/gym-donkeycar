@@ -282,3 +282,48 @@ def test_escaped_quote_split_across_recv_chunks(monkeypatch):
 )
 def test_float_notation_replacement_only_changes_numeric_values(value, expected):
     assert replace_float_notation(value) == expected
+
+
+@pytest.mark.parametrize(
+    "value,expected",
+    [
+        ('{"value": 1,2 , "x": 1}', '{"value": 1.2 , "x": 1}'),
+        ('{"value": 1,2 }', '{"value": 1.2 }'),
+        ('{"a1": 1,2}', '{"a1": 1.2}'),
+        ('{"foo-bar": 1,2}', '{"foo-bar": 1.2}'),
+        ('{"value":1,2e-3}', '{"value":1.2e-3}'),
+        ('{"value":1,2E+3}', '{"value":1.2E+3}'),
+        ('{"value":-0,5}', '{"value":-0.5}'),
+        ('{"arr":[1,2,3],"x":4,5}', '{"arr":[1,2,3],"x":4.5}'),
+    ],
+)
+def test_float_notation_replacement_handles_locale_edge_cases(value, expected):
+    result = replace_float_notation(value)
+    assert result == expected
+    json.loads(result)
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        '{"a":1,"b":2}',
+        '{"a":1, "b":2}',
+        '{"arr":[1,2,3]}',
+        '{"s":"\\"value\\":1,2"}',
+        '{"value":1,"label":"1,2"}',
+    ],
+)
+def test_float_notation_replacement_leaves_valid_json_unchanged(value):
+    assert replace_float_notation(value) == value
+
+
+def test_sd_client_delivers_french_float_frames_with_spaces_and_special_keys(monkeypatch):
+    chunks = [
+        b'{"msg_type":"telemetry","speed": 3,',
+        b'5 ,"a1":-0,25 }\n{"msg_type":"ping","x":1}\n',
+    ]
+
+    client, received = _receive_frames(monkeypatch, chunks, 2)
+
+    assert received == [{"msg_type": "telemetry", "speed": 3.5, "a1": -0.25}, {"msg_type": "ping", "x": 1}]
+    assert client.aborted is False
