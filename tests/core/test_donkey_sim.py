@@ -385,6 +385,151 @@ def test_wait_until_loaded_default_timeout_keeps_legacy_fallback():
     assert stopped == []
 
 
+def _controller_with_handler(conf):
+    handler = DonkeyUnitySimHandler(conf)
+    controller = DonkeyUnitySimContoller.__new__(DonkeyUnitySimContoller)
+    controller.handler = handler
+    controller.conf = conf
+    sent = []
+    queued = []
+    client = SimpleNamespace(
+        is_connected=lambda: True,
+        do_process_msgs=True,
+        send_now=sent.append,
+        queue_message=queued.append,
+        stop=lambda: None,
+    )
+    handler.client = client
+    controller.client = client
+    return controller, handler, sent, queued
+
+
+def test_wait_until_loaded_waits_for_initial_config_send_to_finish():
+    conf = _conf(9091)
+    conf["cam_config"] = {"img_w": 8, "img_h": 6}
+    controller, handler, sent, queued = _controller_with_handler(conf)
+
+    original_send_config = handler.send_config
+    entered = threading.Event()
+    release = threading.Event()
+
+    def gated_send_config(cfg):
+        entered.set()
+        release.wait(timeout=5.0)
+        return original_send_config(cfg)
+
+    errors = []
+    wait_errors = []
+
+    def run_loader():
+        try:
+            handler.on_car_loaded({"msg_type": "car_loaded"})
+        except Exception as exc:
+            errors.append(exc)
+
+    def run_waiter():
+        try:
+            controller.wait_until_loaded()
+        except Exception as exc:
+            wait_errors.append(exc)
+
+    with patch.object(handler, "send_config", side_effect=gated_send_config):
+        loader = threading.Thread(target=run_loader, daemon=True)
+        waiter = threading.Thread(target=run_waiter, daemon=True)
+        try:
+            loader.start()
+            assert entered.wait(timeout=2.0)
+            waiter.start()
+            time.sleep(0.2)
+            assert waiter.is_alive(), "wait_until_loaded returned before send_config finished"
+            release.set()
+            waiter.join(timeout=5.0)
+            loader.join(timeout=5.0)
+        finally:
+            release.set()
+            if waiter.is_alive():
+                waiter.join(timeout=2.0)
+            if loader.is_alive():
+                loader.join(timeout=2.0)
+
+    assert errors == []
+    assert wait_errors == []
+    assert not waiter.is_alive() and not loader.is_alive()
+    assert handler.loaded is True
+    assert controller.get_sensor_size() == (6, 8, 3)
+    assert any(m.get("msg_type") == "control" for m in queued)
+    assert any(m.get("msg_type") == "cam_config" for m in sent)
+
+
+def test_sync_wait_until_loaded_sends_step_mode_after_cam_config():
+    conf = _conf(9091)
+    conf["sync_mode"] = True
+    conf["cam_config"] = {"img_w": 8, "img_h": 6}
+    controller, handler, sent, _ = _controller_with_handler(conf)
+
+    original_send_cam = handler.send_cam_config
+    cam_entered = threading.Event()
+    cam_release = threading.Event()
+
+    def gated_send_cam(*args, **kwargs):
+        cam_entered.set()
+        cam_release.wait(timeout=5.0)
+        return original_send_cam(*args, **kwargs)
+
+    errors = []
+    wait_errors = []
+
+    def run_loader():
+        try:
+            handler.on_car_loaded({"msg_type": "car_loaded"})
+        except Exception as exc:
+            errors.append(exc)
+
+    def run_waiter():
+        try:
+            controller.wait_until_loaded()
+        except Exception as exc:
+            wait_errors.append(exc)
+
+    with patch.object(handler, "send_cam_config", side_effect=gated_send_cam):
+        loader = threading.Thread(target=run_loader, daemon=True)
+        waiter = threading.Thread(target=run_waiter, daemon=True)
+        try:
+            loader.start()
+            assert cam_entered.wait(timeout=2.0)
+            waiter.start()
+            time.sleep(0.2)
+            assert waiter.is_alive(), "sync wait_until_loaded sent step_mode before cam_config finished"
+            cam_release.set()
+            waiter.join(timeout=5.0)
+            loader.join(timeout=5.0)
+        finally:
+            cam_release.set()
+            if waiter.is_alive():
+                waiter.join(timeout=2.0)
+            if loader.is_alive():
+                loader.join(timeout=2.0)
+
+    assert errors == []
+    assert wait_errors == []
+    assert not waiter.is_alive() and not loader.is_alive()
+    msg_types = [m["msg_type"] for m in sent]
+    assert "cam_config" in msg_types
+    assert "step_mode" in msg_types
+    assert msg_types.index("cam_config") < msg_types.index("step_mode")
+
+
+def test_on_need_car_config_sets_config_ready_after_send():
+    handler = _handler_with_mock_client()
+    assert not handler._config_ready.is_set()
+
+    with patch("gym_donkeycar.envs.donkey_sim.time.sleep"):
+        handler.on_need_car_config({})
+
+    assert handler.loaded is True
+    assert handler._config_ready.is_set()
+
+
 def test_sync_reset_rejects_missing_client_without_clearing_state():
     handler = _handler_with_mock_client()
     handler.sync_mode = True
