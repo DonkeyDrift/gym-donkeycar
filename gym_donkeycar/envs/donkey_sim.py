@@ -490,6 +490,9 @@ class DonkeyUnitySimHandler(IMesgHandler):
         "car_name",
         "font_size",
         "ctl_step_ms",
+        "rl_mode",
+        "control_timeout_ms",
+        "observe_player",
     ]
     _LIDAR_CONFIG_KEYS = [
         "deg_per_sweep_inc",
@@ -612,17 +615,9 @@ class DonkeyUnitySimHandler(IMesgHandler):
         self.image_array_b = np.zeros(self.camera_img_size_b, dtype=np.uint8)
 
     def set_car_config(self, conf: Dict[str, Any]) -> None:
-        if "body_style" in conf:
-            self.send_car_config(
-                conf["body_style"],
-                conf["body_rgb"],
-                conf["car_name"],
-                conf["font_size"],
-                ctl_step_ms=conf.get("ctl_step_ms"),
-            )
-        elif conf.get("ctl_step_ms"):
-            # 只给量化控制字段时也发完整 car_config(sim 端解析需要 body_* 键)
-            self.send_car_config(ctl_step_ms=conf["ctl_step_ms"])
+        car_config = self.extract_keys(conf, self._CAR_CONFIG_KEYS)
+        if car_config:
+            self.send_car_config(**car_config)
 
     def set_racer_bio(self, conf: Dict[str, Any]) -> None:
         if "bio" in conf:
@@ -1241,6 +1236,9 @@ class DonkeyUnitySimHandler(IMesgHandler):
         car_name: str = "car",
         font_size: int = 100,
         ctl_step_ms: Optional[int] = None,
+        rl_mode: Optional[int] = None,
+        control_timeout_ms: Optional[float] = None,
+        observe_player: Optional[int] = None,
     ):
         """
         # body_style = "donkey" | "bare" | "car01" | "f1" | "cybertruck"
@@ -1263,9 +1261,15 @@ class DonkeyUnitySimHandler(IMesgHandler):
             "font_size": str(font_size),
         }
         # 量化异步控制(相位协议):>0 时 sim 把控制应用与遥测对齐到物理网格边界,
-        # 动作-观测配对与同步步进 time_step=ctl_step 同构;None/0=旧行为。
-        if ctl_step_ms:
+        # 动作-观测配对与同步步进 time_step=ctl_step 同构;0=显式关闭(旧行为)。
+        if ctl_step_ms is not None:
             msg["ctl_step_ms"] = str(int(ctl_step_ms))
+        if rl_mode is not None:
+            msg["rl_mode"] = str(int(rl_mode))
+        if control_timeout_ms is not None:
+            msg["control_timeout_ms"] = str(float(control_timeout_ms))
+        if observe_player is not None:
+            msg["observe_player"] = str(int(observe_player))
         self.blocking_send(msg)
         time.sleep(0.1)
 

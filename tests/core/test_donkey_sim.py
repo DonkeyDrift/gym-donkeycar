@@ -868,6 +868,90 @@ def test_send_config_rejects_flat_invalid_lidar_geometry_before_any_send():
     assert sent == []
 
 
+def _car_recording_handler():
+    handler = DonkeyUnitySimHandler(_conf(9091))
+    sent = []
+    handler.client = SimpleNamespace(send_now=sent.append)
+    return handler, sent
+
+
+def test_car_config_zero_values_disable_quantized_control_and_deadman():
+    handler, sent = _car_recording_handler()
+
+    with patch("gym_donkeycar.envs.donkey_sim.time.sleep"):
+        handler.set_car_config({"ctl_step_ms": 0})
+        handler.set_car_config({"control_timeout_ms": 0})
+
+    car_messages = [message for message in sent if message["msg_type"] == "car_config"]
+    assert len(car_messages) == 2
+    assert car_messages[0]["ctl_step_ms"] == "0"
+    assert float(car_messages[1]["control_timeout_ms"]) == 0.0
+
+
+def test_car_config_forwards_control_timeout_rl_mode_and_observe_player():
+    handler, sent = _car_recording_handler()
+
+    with patch("gym_donkeycar.envs.donkey_sim.time.sleep"):
+        handler.set_car_config({"control_timeout_ms": 250, "rl_mode": 1, "observe_player": 1})
+
+    car_messages = [message for message in sent if message["msg_type"] == "car_config"]
+    assert len(car_messages) == 1
+    message = car_messages[0]
+    assert float(message["control_timeout_ms"]) == 250.0
+    assert int(message["rl_mode"]) == 1
+    assert int(message["observe_player"]) == 1
+    for key in ("body_style", "body_r", "body_g", "body_b", "car_name", "font_size"):
+        assert isinstance(message[key], str)
+
+
+def test_send_car_config_omits_optional_switches_by_default():
+    handler, sent = _car_recording_handler()
+
+    with patch("gym_donkeycar.envs.donkey_sim.time.sleep"):
+        handler.send_car_config()
+
+    car_messages = [message for message in sent if message["msg_type"] == "car_config"]
+    assert len(car_messages) == 1
+    for key in ("ctl_step_ms", "control_timeout_ms", "rl_mode", "observe_player"):
+        assert key not in car_messages[0]
+
+
+def test_set_car_config_partial_body_keys_use_defaults():
+    handler, sent = _car_recording_handler()
+
+    with patch("gym_donkeycar.envs.donkey_sim.time.sleep"):
+        handler.set_car_config({"body_style": "f1"})
+
+    car_messages = [message for message in sent if message["msg_type"] == "car_config"]
+    assert len(car_messages) == 1
+    message = car_messages[0]
+    assert message["body_style"] == "f1"
+    assert (message["body_r"], message["body_g"], message["body_b"]) == ("255", "255", "255")
+    assert message["car_name"] == "car"
+    assert message["font_size"] == "100"
+
+
+def test_set_car_config_ignores_non_car_keys():
+    handler, sent = _car_recording_handler()
+
+    handler.set_car_config({"noise": 0.5, "cam_config": {"fps": 30}})
+
+    assert sent == []
+
+
+def test_send_config_merges_control_timeout_with_partial_nested_car_config():
+    conf = _conf(9091)
+    conf["control_timeout_ms"] = 300
+    conf["car_config"] = {"body_style": "f1"}
+
+    _, sent = _send_config_recording(conf)
+
+    car_messages = [message for message in sent if message["msg_type"] == "car_config"]
+    assert len(car_messages) == 1
+    assert car_messages[0]["body_style"] == "f1"
+    assert float(car_messages[0]["control_timeout_ms"]) == 300.0
+
+
 class _FakeClient:
     """Minimal SimClient double recording stop/connect calls.
 
