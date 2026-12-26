@@ -57,6 +57,20 @@ def _decode_jpeg_to_rgb(jpg_bytes: bytes) -> Optional[np.ndarray]:
 logger = logging.getLogger(__name__)
 
 
+def validate_speed_conf(conf: Dict[str, Any]) -> None:
+    speed_target = conf.get("speed_target")
+    speed_targets = conf.get("speed_targets")
+    if speed_target is not None and speed_targets is not None:
+        raise ValueError("speed_target and speed_targets are mutually exclusive")
+    if speed_target is not None and float(speed_target) <= 0.0:
+        raise ValueError("speed_target must be > 0")
+    if speed_targets is not None:
+        if not isinstance(speed_targets, (list, tuple)) or len(speed_targets) == 0:
+            raise ValueError("speed_targets must be a non-empty list")
+        if any(float(v) <= 0.0 for v in speed_targets):
+            raise ValueError("all speed_targets entries must be > 0")
+
+
 # Math helpers added by CireNeikual (222464)
 def euler_to_quat(e):
     cx = np.cos(e[0] * 0.5)
@@ -97,6 +111,7 @@ def rotate_vec(q, v):
 
 class DonkeyUnitySimContoller:
     def __init__(self, conf: Dict[str, Any]):
+        validate_speed_conf(conf)
         logger.setLevel(conf["log_level"])
 
         self.conf = conf
@@ -268,6 +283,14 @@ class DonkeyUnitySimHandler(IMesgHandler):
         # obs = [...8维状态, a_{k-1}.steer, a_{k-1}.thr, a_{k-2}.steer, a_{k-2}.thr]
         self.obs_inflight = bool(conf.get("obs_inflight", False))
         self._inflight = [np.zeros(2, dtype=np.float32), np.zeros(2, dtype=np.float32)]  # [prev, last]
+        self.enable_brake = bool(conf.get("enable_brake", False))
+        self._fixed_speed_target = conf.get("speed_target")
+        self.speed_targets = ([float(v) for v in conf["speed_targets"]]
+                              if conf.get("speed_targets") is not None else None)
+        self.has_speed_target = self._fixed_speed_target is not None or self.speed_targets is not None
+        self.speed_target = (float(self._fixed_speed_target) if self._fixed_speed_target is not None
+                             else (self.speed_targets[0] if self.speed_targets else None))
+        self._target_rng = np.random.default_rng()
 
         # sensor size - height, width, depth
         self.camera_img_size = conf["cam_resolution"]
@@ -655,6 +678,14 @@ class DonkeyUnitySimHandler(IMesgHandler):
 
     # ------- Env interface ---------- #
 
+    def _sample_speed_target(self, seed: Optional[int] = None) -> None:
+        if self._fixed_speed_target is not None:
+            self.speed_target = float(self._fixed_speed_target)
+        elif self.speed_targets is not None:
+            if seed is not None:
+                self._target_rng = np.random.default_rng(seed)
+            self.speed_target = float(self._target_rng.choice(self.speed_targets))
+
     def reset(self, seed: Optional[int] = None) -> None:
         logger.debug("reseting")
 
@@ -664,6 +695,7 @@ class DonkeyUnitySimHandler(IMesgHandler):
                 raise ConnectionError("simulator disconnected before sync reset")
 
         self.timer.reset()
+        self._sample_speed_target(seed=seed)
 
         if self.sync_mode:
             # 同步模式:先清状态,再发 reset_car,自旋等模拟器的 reset 应答帧
@@ -747,7 +779,8 @@ class DonkeyUnitySimHandler(IMesgHandler):
 
     def get_obs_size(self):
         if self.state_obs:
-            base = self.OBS_VECTOR_SIZE + (4 if self.obs_inflight else 0)
+            base = (self.OBS_VECTOR_SIZE + (1 if self.has_speed_target else 0)
+                    + (4 if self.obs_inflight else 0))
             return (base,)
         return self.camera_img_size
 
@@ -786,7 +819,8 @@ class DonkeyUnitySimHandler(IMesgHandler):
         if self.obs_inflight:
             self._inflight[0] = self._inflight[1]
             self._inflight[1] = inflight_action
-        self.send_control(steer, throttle)
+        brake = float(values[2]) if self.enable_brake and len(values) >= 3 else 0.0
+        self.send_control(steer, throttle, brake)
 
     def observe(self) -> Tuple[np.ndarray, float, bool, Dict[str, Any]]:
         strict_stale = self.raise_on_stale or "observe_timeout" in self.conf
@@ -823,6 +857,10 @@ class DonkeyUnitySimHandler(IMesgHandler):
                 ],
                 dtype=np.float32,
             )
+            if self.has_speed_target:
+                observation = np.concatenate(
+                    [observation, np.array([self.speed_target / 10.0], dtype=np.float32)]
+                )
             if self.obs_inflight:
                 # INFLIGHT: 追加在飞指令 [a_{k-1}.steer, a_{k-1}.thr, a_{k-2}.steer, a_{k-2}.thr]
                 # _inflight[1]=最新 take_action(a_{k-1}),_inflight[0]=a_{k-2},最新在前
@@ -855,6 +893,7 @@ class DonkeyUnitySimHandler(IMesgHandler):
             "lap": self.lap,
             "frame_id": self.frame_id,
             "state_obs": self.state_obs,
+            "speed_target": self.speed_target,
         }
 
         # Add the second image to the dict

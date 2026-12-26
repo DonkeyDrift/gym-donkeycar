@@ -16,7 +16,7 @@ import numpy as np
 from gymnasium import spaces
 
 from gym_donkeycar.envs.donkey_proc import DonkeyUnityProcess
-from gym_donkeycar.envs.donkey_sim import DonkeyUnitySimContoller
+from gym_donkeycar.envs.donkey_sim import DonkeyUnitySimContoller, validate_speed_conf
 
 logger = logging.getLogger(__name__)
 
@@ -53,6 +53,7 @@ def supply_defaults(conf: Dict[str, Any]) -> None:
         ("sim_update_root", os.path.expanduser("~/.donkeycar/simulators")),
         ("sim_update_cache_hours", 24),
         ("sim_update_keep_versions", 2),
+        ("enable_brake", False),
     ]
 
     if "exe_path" not in conf:
@@ -107,6 +108,7 @@ class DonkeyEnv(gym.Env):
 
         # ensure defaults are supplied if missing.
         supply_defaults(conf)
+        validate_speed_conf(conf)
 
         frame_skip = conf["frame_skip"]
         if isinstance(frame_skip, bool) or not isinstance(frame_skip, Integral) or frame_skip <= 0:
@@ -148,14 +150,12 @@ class DonkeyEnv(gym.Env):
             # start simulation com
             self.viewer = DonkeyUnitySimContoller(conf=conf)
 
-            # Note: for some RL algorithms, it would be better to normalize the action space to [-1, 1]
-            # and then rescale to proper limtis
-            # steering and throttle
-            self.action_space = spaces.Box(
-                low=np.array([-float(conf["steer_limit"]), float(conf["throttle_min"])]),
-                high=np.array([float(conf["steer_limit"]), float(conf["throttle_max"])]),
-                dtype=np.float32,
-            )
+            low = [-float(conf["steer_limit"]), float(conf["throttle_min"])]
+            high = [float(conf["steer_limit"]), float(conf["throttle_max"])]
+            if conf["enable_brake"]:
+                low.append(0.0)
+                high.append(1.0)
+            self.action_space = spaces.Box(low=np.array(low), high=np.array(high), dtype=np.float32)
 
             # Camera configuration is exchanged during the load handshake;
             # wait before declaring the observation space so per-axis camera
